@@ -12,7 +12,7 @@ elif [ -x "$HOME/.blood/bin/blood" ]; then
     BLOOD_BIN="$HOME/.blood/bin/blood"
 else
     echo "error: Blood compiler not found." >&2
-    echo "Install it with:" >&2
+    echo "Install it from https://blood-lang.org (verifies SHA-256 checksums):" >&2
     echo "  curl -fsSL https://blood-lang.org/install.sh | sh" >&2
     echo "  export PATH=\"\$HOME/.blood/bin:\$PATH\"" >&2
     exit 1
@@ -28,6 +28,15 @@ fi
 
 mkdir -p "$INSTALL_DIR"
 
+# Refuse overwriting a symlink at the destination binary path.
+if [ -L "$BIN_PATH" ]; then
+    echo "error: refusing to overwrite symlink at $BIN_PATH" >&2
+    exit 1
+fi
+
+STAGE_BIN="$(mktemp "$INSTALL_DIR/.pomodoro-xfce.XXXXXX")"
+trap 'rm -f "$STAGE_BIN"' EXIT
+
 echo "==> Checking, linting, and testing pomodoro-xfce..."
 (
     cd "$REPO_ROOT"
@@ -35,21 +44,28 @@ echo "==> Checking, linting, and testing pomodoro-xfce..."
     "$BLOOD_BIN" lint
     "$BLOOD_BIN" test
     echo "==> Building release binary -> $BIN_PATH"
-    "$BLOOD_BIN" build --release -o "$BIN_PATH"
+    "$BLOOD_BIN" build --release -o "$STAGE_BIN"
 )
 
-chmod +x "$BIN_PATH"
-"$BIN_PATH" config init
+chmod 0755 "$STAGE_BIN"
+mv -f "$STAGE_BIN" "$BIN_PATH"
+trap - EXIT
+
+# Keep newly created config directories/files owner-only.
+(umask 077 && "$BIN_PATH" config init)
 
 # Auto-detect an existing XFCE GenMon plugin pointing at pomodoro-xfce for instant refresh.
 PANEL_DIR="$HOME/.config/xfce4/panel"
 DETECTED_GENMON=""
 if [ -d "$PANEL_DIR" ]; then
     for rc in "$PANEL_DIR"/genmon-*.rc; do
-        [ -f "$rc" ] || continue
-        if grep -q "pomodoro-xfce" "$rc" 2>/dev/null; then
-            DETECTED_GENMON="$(basename "$rc" .rc)"
-            break
+        [ -f "$rc" ] && [ ! -L "$rc" ] || continue
+        if grep -Fq -- "pomodoro-xfce" "$rc" 2>/dev/null; then
+            CANDIDATE="$(basename "$rc" .rc)"
+            if [[ "$CANDIDATE" =~ ^genmon-[0-9]+$ ]]; then
+                DETECTED_GENMON="$CANDIDATE"
+                break
+            fi
         fi
     done
 fi

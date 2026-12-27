@@ -104,9 +104,15 @@ pub fn apply_config_set(cfg: Config, key: str, value: str) -> Result<Config, str
         return .Ok(Config { genmon_id: value.clone(), ..cfg.sanitized() })
     }
     if key == "work-sound" || key == "work_done_sound" {
+        if !value.is_empty() && !is_safe_sound_path(value) {
+            return .Err("sound path must be an absolute path without '..' or control characters")
+        }
         return .Ok(Config { work_done_sound: value.clone(), ..cfg.sanitized() })
     }
     if key == "break-sound" || key == "break_done_sound" {
+        if !value.is_empty() && !is_safe_sound_path(value) {
+            return .Err("sound path must be an absolute path without '..' or control characters")
+        }
         return .Ok(Config { break_done_sound: value.clone(), ..cfg.sanitized() })
     }
     .Err("unknown config key '$key'")
@@ -180,6 +186,10 @@ pub fn run_cli(args: Vec<str>) -> u8 needs {
 
     if cmd == "render" {
         let override_bin: Option<str> = if args.len() >= 3 && args[1] == "--bin" {
+            if !is_safe_click_path(args[2]) {
+                std.sys.Stdio.eprintln("pomodoro-xfce: invalid --bin path")
+                return 2
+            }
             .Some(args[2].clone())
         } else {
             .None

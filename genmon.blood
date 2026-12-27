@@ -1,6 +1,6 @@
 namespace pomodoro
 
-/// Escapes special XML/Pango characters so dynamic strings never break GenMon markup.
+/// Escapes special XML/Pango characters so dynamic strings never break Pango markup.
 pub fn escape_markup(text: str) -> str {
     let out = std.bytes.Bytes.with_capacity(text.len())
     let raw = std.bytes.of_str(text)
@@ -22,7 +22,47 @@ pub fn escape_markup(text: str) -> str {
     out.to_str() ?? ""
 }
 
-/// Single-quotes a command path safely for GLib/shell command-line parsing in `<txtclick>`.
+/// Validates a strict hexadecimal Pango color (`#RGB`, `#RRGGBB`, or `#RRGGBBAA`).
+pub fn is_safe_hex_color(s: str) -> bool {
+    let n = s.len()
+    if n != 4 && n != 7 && n != 9 {
+        return false
+    }
+    let raw = std.bytes.of_str(s)
+    if raw[0] != '#' {
+        return false
+    }
+    for i in 1..n {
+        let b = raw[i]
+        let is_hex = (b >= '0' && b <= '9')
+            || (b >= 'a' && b <= 'f')
+            || (b >= 'A' && b <= 'F')
+        if !is_hex {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates a binary path before embedding it inside XFCE GenMon `<txtclick>`.
+/// Because `xfce4-genmon-plugin` extracts `<txtclick>...</txtclick>` with raw `strstr()`
+/// and passes it straight to `g_spawn_command_line_async()` without XML unescaping,
+/// forbidding `<`, `>`, and ASCII control bytes prevents both tag breakout and line injection.
+pub fn is_safe_click_path(path: str) -> bool {
+    let n = path.len()
+    if n == 0 || n > 4096 {
+        return false
+    }
+    let raw = std.bytes.of_str(path)
+    for b in raw {
+        if b < 0x20 || b == 0x7f || b == '<' || b == '>' {
+            return false
+        }
+    }
+    true
+}
+
+/// Single-quotes a validated path safely for GLib's `g_shell_parse_argv()` inside `<txtclick>`.
 pub fn shell_quote(arg: str) -> str {
     let out = std.bytes.Bytes.with_capacity(arg.len() + 2)
     out.push_byte('\'')
@@ -38,17 +78,18 @@ pub fn shell_quote(arg: str) -> str {
     out.to_str() ?? "''"
 }
 
-/// Selects the Pango foreground color for the current phase and timer status.
+/// Selects a validated Pango hex color for the current phase and timer status.
 priv fn active_color(state: State, cfg: Config) -> str {
-    match state.status {
-        .Idle => cfg.color_idle.clone()
-        .Paused => cfg.color_paused.clone()
+    let (candidate, fallback): (str, str) = match state.status {
+        .Idle => (cfg.color_idle.clone(), "#B2BEC3")
+        .Paused => (cfg.color_paused.clone(), "#FDCB6E")
         .Running => match state.phase {
-            .Work => cfg.color_work.clone()
-            .ShortBreak => cfg.color_short_break.clone()
-            .LongBreak => cfg.color_long_break.clone()
+            .Work => (cfg.color_work.clone(), "#FF6B6B")
+            .ShortBreak => (cfg.color_short_break.clone(), "#4ECDC4")
+            .LongBreak => (cfg.color_long_break.clone(), "#74B9FF")
         }
     }
+    if is_safe_hex_color(candidate) { candidate } else { fallback }
 }
 
 /// Renders the XFCE `xfce4-genmon-plugin` pseudo-XML output (`<txt>`, `<txtclick>`, `<tool>`).
@@ -56,7 +97,7 @@ pub fn render_genmon(state: State, cfg: Config, now_epoch_s: i64, self_bin: str)
     let safe = cfg.sanitized()
     let rem = effective_remaining(state, now_epoch_s)
     let mmss = format_mmss(rem)
-    let color = escape_markup(active_color(state, safe))
+    let color = active_color(state, safe)
     let icon = match state.status {
         .Paused => "⏸"
         .Idle | .Running => state.phase.icon()
@@ -71,8 +112,6 @@ pub fn render_genmon(state: State, cfg: Config, now_epoch_s: i64, self_bin: str)
         let count_str = std.text.show(state.completed_today)
         txt.push("<span foreground='#95A5A6' size='small'> · $count_str</span>")
     }
-
-    let click_cmd = escape_markup("${shell_quote(self_bin)} toggle")
 
     let phase_lbl = escape_markup(state.phase.label())
     let status_lbl = escape_markup(state.status.label())
@@ -90,7 +129,15 @@ pub fn render_genmon(state: State, cfg: Config, now_epoch_s: i64, self_bin: str)
     tool.push("Today: <b>$today_count</b> completed · Cycle: $step/$interval\n")
     tool.push("<i>$click_hint · CLI: pomodoro-xfce help</i>")
 
-    "<txt>$txt</txt>\n<txtclick>$click_cmd</txtclick>\n<tool>$tool</tool>\n"
+    let out: str = "<txt>$txt</txt>\n"
+    // GenMon parses <txtclick> literally without XML unescaping, so emit raw shell-quoted
+    // syntax only when `self_bin` passes strict tag-breakout and control-char validation.
+    if is_safe_click_path(self_bin) {
+        let click_cmd = "${shell_quote(self_bin)} toggle"
+        out.push("<txtclick>$click_cmd</txtclick>\n")
+    }
+    out.push("<tool>$tool</tool>\n")
+    out
 }
 
 /// Renders a human-readable terminal summary for `pomodoro-xfce status`.

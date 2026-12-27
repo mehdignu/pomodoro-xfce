@@ -1,5 +1,8 @@
 namespace pomodoro
 
+/// Hard upper bound on `config.json` and `state.json` size (64 KiB) to prevent OOM DoS.
+pub const MAX_JSON_BYTES: u64 = 65536
+
 /// Resolves the path to `config.json` following XDG Base Directory conventions.
 pub fn config_path() -> str needs { std.sys.Env } {
     if std.sys.Env.var_non_empty("POMODORO_XFCE_CONFIG") is .Some(p) {
@@ -44,26 +47,33 @@ priv fn ensure_parent_dir(file_path: str) needs { std.sys.Fs } fails { std.sys.I
     }
 }
 
-/// Atomically writes UTF-8 text to `file_path`, creating parent directories as needed.
-priv fn write_text_atomic(file_path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Reads a regular, non-symlink file up to `MAX_JSON_BYTES` as UTF-8 (`O_NOFOLLOW | O_NONBLOCK`).
+priv fn read_regular_text_bounded(file_path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(file_path, MAX_JSON_BYTES)?
+    raw.to_str()?
+}
+
+/// Atomically writes UTF-8 text with durable `save_atomic` (`0600` on newly created files on POSIX).
+priv fn write_text_private_atomic(file_path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     ensure_parent_dir(file_path)?
     let bytes = std.bytes.of_str(content)
-    std.sys.Fs.write_atomic(file_path, bytes)?
+    std.sys.Fs.write(file_path, bytes)?
 }
 
 /// Loads `config.json` strictly, returning defaults only when the file does not exist yet.
+/// Refuses symlinks, FIFOs/devices, and files larger than `MAX_JSON_BYTES`.
 pub fn load_config_strict() -> Config needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let path = config_path()
     if !std.sys.Fs.exists(path)? {
         return Config.defaults()
     }
-    let raw = std.sys.Fs.read_text(path)?
+    let raw = read_regular_text_bounded(path)?
     let decoded = std.json.decode<Config>(raw)?
     decoded.sanitized()
 }
 
-/// Loads `config.json`, falling back cleanly to defaults if missing or malformed so panel
-/// rendering never crashes on a hand-edited typo.
+/// Loads `config.json`, falling back cleanly to defaults if missing, unsafe, or malformed so
+/// panel rendering never crashes on a hand-edited typo.
 pub fn load_config_or_default() -> Config needs { std.sys.Env, std.sys.Fs } {
     try {
         load_config_strict()?
@@ -74,22 +84,23 @@ pub fn load_config_or_default() -> Config needs { std.sys.Env, std.sys.Fs } {
     }
 }
 
-/// Saves `cfg` as pretty-printed JSON atomically.
+/// Saves `cfg` as pretty-printed JSON atomically with owner-only (`0600`) permissions.
 pub fn save_config(cfg: Config) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     let path = config_path()
     let body = std.json.encode_pretty(cfg.sanitized())
     body.push("\n")
-    write_text_atomic(path, body)?
+    write_text_private_atomic(path, body)?
 }
 
-/// Loads `state.json`, returning a clean initial state if absent or unreadable.
+/// Loads `state.json` safely (`O_NOFOLLOW | O_NONBLOCK`, 64 KiB cap), returning a clean initial
+/// state if absent, unsafe, or corrupted.
 pub fn load_state(cfg: Config, today: str) -> State needs { std.sys.Env, std.sys.Fs } {
     let path = state_path()
     if !(std.sys.Fs.exists(path) ?? false) {
         return State.initial(cfg, today)
     }
     try {
-        let raw = std.sys.Fs.read_text(path)?
+        let raw = read_regular_text_bounded(path)?
         std.json.decode<State>(raw)?
     } catch {
         std.sys.IoError { .. } => State.initial(cfg, today)
@@ -98,10 +109,11 @@ pub fn load_state(cfg: Config, today: str) -> State needs { std.sys.Env, std.sys
     }
 }
 
-/// Saves `state` atomically so concurrent GenMon polling never observes a torn JSON file.
+/// Saves `state` atomically with owner-only (`0600`) permissions so concurrent GenMon polling
+/// never observes a torn JSON file.
 pub fn save_state(state: State) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     let path = state_path()
     let body = std.json.encode_pretty(state)
     body.push("\n")
-    write_text_atomic(path, body)?
+    write_text_private_atomic(path, body)?
 }

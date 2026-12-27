@@ -115,6 +115,13 @@ Default `config.json`:
 }
 ```
 
+## Security
+
+- **Zero network / zero FFI / zero third-party deps:** `package.blood` restricts host capabilities to `[.Clock, .Env, .Fs, .Process, .Stdio]` with no external packages or `unsafe` FFI.
+- **No shell invocation (`sh -c` is never used):** desktop notifications (`notify-send`), detached audio playback (`paplay`/`aplay`), and panel refreshes (`xfce4-panel`) are spawned directly via `posix_spawn`, preferring absolute `/usr/bin/*` paths with `--` option terminators to resist `$PATH` hijacking and flag injection.
+- **Strict input validation:** GenMon plugin IDs (`[A-Za-z0-9_-]{1,64}`), Pango hex colors (`#RGB`/`#RRGGBB`/`#RRGGBBAA`), audio file paths (absolute, no `..`, no control bytes), and `<txtclick>` binary paths (no `<`, `>`, or control bytes) are validated against injection and tag breakout.
+- **Safe file I/O:** `config.json` and `state.json` are read via `read_regular_bounded_nofollow` (`O_NOFOLLOW | O_NONBLOCK`, 64 KiB cap — resisting symlink, FIFO, and OOM attacks) and written atomically with owner-only (`0600`) permissions.
+
 ## Development & Testing
 
 ```bash

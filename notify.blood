@@ -8,24 +8,6 @@ pub service Alerts default Alerts.Live {
     fn refresh_panel(genmon_id: str)
 }
 
-/// Runs a short best-effort external desktop command, returning `false` if the helper could not run.
-priv fn run_best_effort(program: str, move args: Vec<str>, timeout_ns: u64) -> bool needs { std.sys.Process } {
-    let base = std.sys.command(program)
-    let cmd = std.sys.Command {
-        args
-        stdout: .Null
-        stderr: .Null
-        timeout_ns
-        ..base
-    }
-    try {
-        let out = std.sys.Process.run_status(cmd)?
-        out.status == std.sys.Exit.Code { code: 0 }
-    } catch {
-        std.sys.IoError { .. } => false
-    }
-}
-
 /// Validates that a GenMon plugin ID contains only safe identifier characters (`[A-Za-z0-9_-]`, max 64 bytes).
 pub fn is_safe_genmon_id(id: str) -> bool {
     if id.is_empty() || id.len() > 64 {
@@ -45,7 +27,112 @@ pub fn is_safe_genmon_id(id: str) -> bool {
     true
 }
 
-/// Production desktop layer backed by `notify-send`, `paplay`/`aplay`, and `xfce4-panel`.
+/// Validates an audio file path: must be absolute (`/`), bounded (<= 4096 bytes), contain no ASCII
+/// control characters, and contain no `..` path traversal segments.
+pub fn is_safe_sound_path(path: str) -> bool {
+    let n = path.len()
+    if n == 0 || n > 4096 {
+        return false
+    }
+    let raw = std.bytes.of_str(path)
+    if raw[0] != '/' {
+        return false
+    }
+    for b in raw {
+        if b < 0x20 || b == 0x7f {
+            return false
+        }
+    }
+    let parts = path.split("/")
+    for seg in parts {
+        if seg == ".." {
+            return false
+        }
+    }
+    true
+}
+
+/// Runs a short best-effort external desktop binary without invoking a shell.
+/// Tries `preferred_abs` (e.g. `/usr/bin/notify-send`) first to resist `$PATH` hijacking,
+/// falling back to `fallback_name` only when `preferred_abs` is missing (`IoKind.NotFound`).
+priv fn run_direct(
+    preferred_abs: str,
+    fallback_name: str,
+    args: Vec<str>,
+    timeout_ns: u64,
+) -> bool needs { std.sys.Process } {
+    let base1 = std.sys.command(preferred_abs)
+    let cmd1 = std.sys.Command {
+        args: [a.clone() for a in args]
+        stdout: .Null
+        stderr: .Null
+        timeout_ns
+        ..base1
+    }
+    let missing_abs = try {
+        let out = std.sys.Process.run_status(cmd1)?
+        return out.status == std.sys.Exit.Code { code: 0 }
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => true
+        std.sys.IoError { .. } => false
+    }
+    if !missing_abs {
+        return false
+    }
+
+    let base2 = std.sys.command(fallback_name)
+    let cmd2 = std.sys.Command {
+        args: [a.clone() for a in args]
+        stdout: .Null
+        stderr: .Null
+        timeout_ns
+        ..base2
+    }
+    try {
+        let out = std.sys.Process.run_status(cmd2)?
+        out.status == std.sys.Exit.Code { code: 0 }
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Spawns a detached audio player directly via `posix_spawn` (no `/bin/sh` shell invocation)
+/// so 1-second GenMon polling never blocks waiting for audio playback.
+priv fn spawn_detached_direct(program: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let base = std.sys.command(program)
+    let cmd = std.sys.Command {
+        args: [a.clone() for a in args]
+        stdout: .Null
+        stderr: .Null
+        timeout_ns: 0
+        ..base
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Null
+        stderr: .Null
+        own_group: true
+        reset_sigpipe: true
+        detached: true
+    }
+    try {
+        let child = std.sys.spawn_io(cmd, opts)?
+        let detached = std.sys.IoChild.detach(move child)
+        match move detached {
+            .Ok(_) => true
+            .Err(err) => {
+                let std.sys.IoDetachError { child: failed_child, error: _ } = move err
+                std.sys.IoChild.abort(move failed_child)
+                false
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Production desktop layer backed directly by `notify-send`, `paplay`/`aplay`, and `xfce4-panel`
+/// with zero shell execution (`sh -c` is never invoked).
 pub layer Alerts.Live: Alerts needs { std.sys.Process } {
     fn notify(title: str, body: str, icon: str) {
         let args: Vec<str> = [
@@ -56,17 +143,22 @@ pub layer Alerts.Live: Alerts needs { std.sys.Process } {
             title.clone(),
             body.clone(),
         ]
-        let _ = run_best_effort("notify-send", move args, 2000000000)
+        let _ = run_direct("/usr/bin/notify-send", "notify-send", args, 2000000000)
     }
 
     fn play_sound(path: str) {
-        if path.is_empty() {
+        if !is_safe_sound_path(path) {
             return
         }
-        // Background playback so GenMon 1-second polling never blocks waiting for audio output.
-        let script = "if command -v paplay >/dev/null 2>&1; then paplay -- \"$1\" </dev/null >/dev/null 2>&1 & elif command -v aplay >/dev/null 2>&1; then aplay -q -- \"$1\" </dev/null >/dev/null 2>&1 & fi"
-        let args: Vec<str> = ["-c", script, "_", path.clone()]
-        let _ = run_best_effort("sh", move args, 1000000000)
+        let paplay_args: Vec<str> = ["--", path.clone()]
+        if spawn_detached_direct("/usr/bin/paplay", paplay_args) {
+            return
+        }
+        let aplay_args: Vec<str> = ["-q", "--", path.clone()]
+        if spawn_detached_direct("/usr/bin/aplay", aplay_args) {
+            return
+        }
+        let _ = spawn_detached_direct("paplay", ["--", path.clone()])
     }
 
     fn refresh_panel(genmon_id: str) {
@@ -74,7 +166,7 @@ pub layer Alerts.Live: Alerts needs { std.sys.Process } {
             return
         }
         let args: Vec<str> = ["--plugin-event=$genmon_id:refresh:bool:true"]
-        let _ = run_best_effort("xfce4-panel", move args, 1000000000)
+        let _ = run_direct("/usr/bin/xfce4-panel", "xfce4-panel", args, 1000000000)
     }
 }
 

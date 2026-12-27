@@ -243,11 +243,53 @@ test "markup escaping and genmon rendering produce well-formed XML" {
     assert xml.contains("</txt>")
     assert xml.contains("24:55")
     assert xml.contains("· 2")
-    assert xml.contains("<txtclick>&apos;/home/user/.local/bin/pomodoro-xfce&apos; toggle</txtclick>")
+    assert xml.contains("<txtclick>'/home/user/.local/bin/pomodoro-xfce' toggle</txtclick>")
     assert xml.contains("<tool>")
     assert xml.contains("Focus (Running)")
     assert xml.contains("Today: <b>2</b> completed")
     assert xml.contains("Click to pause")
+}
+
+test "security: markup, click path, hex color, and sound path validators reject injection payloads" {
+    // Hex color validation blocks Pango attribute injection and falls back to safe default.
+    assert is_safe_hex_color("#FF6B6B")
+    assert is_safe_hex_color("#abc")
+    assert is_safe_hex_color("#112233FF")
+    assert !is_safe_hex_color("#FF6B6B' weight='heavy")
+    assert !is_safe_hex_color("red")
+    assert !is_safe_hex_color("#GGGGGG")
+
+    let hostile_cfg = Config {
+        color_work: "#FF0000' onclick='evil"
+        ..Config.defaults()
+    }
+    let state = State {
+        phase: .Work
+        status: .Running
+        remaining_secs: 1500
+        ends_at_epoch_s: 2500
+        today_date: "2026-12-27"
+    }
+    // Tag breakout or newline inside binary path suppresses <txtclick> entirely.
+    let breakout_xml = render_genmon(state, hostile_cfg, 1005, "/tmp/x</txtclick><click>evil")
+    assert breakout_xml.contains("foreground='#FF6B6B'")
+    assert !breakout_xml.contains("<txtclick>")
+    assert !breakout_xml.contains("onclick")
+
+    assert is_safe_click_path("/home/user/.local/bin/pomodoro-xfce")
+    assert !is_safe_click_path("")
+    assert !is_safe_click_path("/tmp/a\nb")
+    assert !is_safe_click_path("/tmp/a</txtclick>")
+
+    // Sound path validation blocks relative paths, path traversal, and control bytes.
+    assert is_safe_sound_path("/usr/share/sounds/freedesktop/stereo/complete.oga")
+    assert !is_safe_sound_path("")
+    assert !is_safe_sound_path("relative/sound.oga")
+    assert !is_safe_sound_path("/usr/share/../../etc/passwd")
+    assert !is_safe_sound_path("/tmp/bell\n.oga")
+    assert apply_config_set(Config.defaults(), "work-sound", "relative.oga") is .Err(_)
+    assert apply_config_set(Config.defaults(), "work-sound", "/tmp/../etc/shadow") is .Err(_)
+    assert apply_config_set(Config.defaults(), "work-sound", "") is .Ok(_)
 }
 
 test "property: state machine invariants hold across random action sequences" (seed: u64, mut tape: std.Tape) {
@@ -346,7 +388,7 @@ test "end-to-end CLI lifecycle with MemFs, Clock.Test, Stdio.Capture, and Record
         let out0 = std.sys.Stdio.Capture.stdout_text()?
         assert out0.contains("20:00")
         assert out0.contains("Focus (Ready)")
-        assert out0.contains("&apos;/home/test/.local/bin/pomodoro-xfce&apos; toggle")
+        assert out0.contains("'/home/test/.local/bin/pomodoro-xfce' toggle")
 
         // Click/toggle starts timer and refreshes configured GenMon plugin.
         assert run_cli(["toggle"]) == 0
