@@ -290,6 +290,51 @@ test "security: markup, click path, hex color, and sound path validators reject 
     assert apply_config_set(Config.defaults(), "work-sound", "relative.oga") is .Err(_)
     assert apply_config_set(Config.defaults(), "work-sound", "/tmp/../etc/shadow") is .Err(_)
     assert apply_config_set(Config.defaults(), "work-sound", "") is .Ok(_)
+
+    // Terminal output strips ANSI ESC and control characters.
+    assert sanitize_terminal_text("/tmp/ok\u{001b}[31mred\n") == "/tmp/ok[31mred"
+}
+
+test "security: tampered state with extreme integer values never overflows or traps" {
+    let cfg = Config.defaults()
+    let today = "2026-12-27"
+
+    // Extreme future end timestamp is clamped to phase duration.
+    let far_future = State {
+        phase: .Work
+        status: .Running
+        remaining_secs: 1500
+        ends_at_epoch_s: std.i64.MAX
+        completed_today: std.u64.MAX
+        cycle_count: std.u64.MAX
+        today_date: today.clone()
+    }
+    let clamped = tick(far_future, cfg, 1000, today)
+    assert clamped.changed
+    assert clamped.state.ends_at_epoch_s == 2500
+    assert effective_remaining(clamped.state, 1000) == 1500
+
+    // Extreme negative timestamp diff never overflows signed i64.
+    assert effective_remaining(far_future, std.i64.MIN) == std.u64.MAX
+
+    // Completion at u64.MAX saturates instead of trapping with integer_overflow.
+    let maxed = State {
+        phase: .Work
+        status: .Running
+        remaining_secs: 1500
+        ends_at_epoch_s: 1000
+        completed_today: std.u64.MAX
+        cycle_count: std.u64.MAX
+        today_date: today.clone()
+    }
+    let done = tick(maxed, cfg, 1000, today)
+    assert done.changed
+    assert done.state.completed_today == std.u64.MAX
+    assert done.state.cycle_count == std.u64.MAX
+
+    // Skip at u64.MAX saturates cleanly.
+    let skipped = skip(maxed, cfg, today)
+    assert skipped.status == .Idle
 }
 
 test "property: state machine invariants hold across random action sequences" (seed: u64, mut tape: std.Tape) {

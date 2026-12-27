@@ -182,16 +182,36 @@ pub fn sync_day(state: State, today: str) -> (State, bool) {
     (clone_state(state), false)
 }
 
+/// Increments a `u64` without trapping on `u64.MAX` (defends against tampered `state.json`).
+priv fn saturating_inc(x: u64) -> u64 {
+    if x == std.u64.MAX { std.u64.MAX } else { x + 1 }
+}
+
+/// Adds positive seconds `dur` (`<= 86400`) to `now_epoch_s` without overflowing `i64`.
+priv fn saturating_add_secs(now_epoch_s: i64, dur: u64) -> i64 {
+    let clamped = if dur > 86400 { 86400 } else { dur }
+    let d = clamped.to_i64()
+    if now_epoch_s > (std.i64.MAX - d) {
+        std.i64.MAX
+    } else {
+        now_epoch_s + d
+    }
+}
+
+/// Computes exact `ends_at - now` in seconds when `ends_at > now`, safe across all `i64` values.
+@overflow(wrap)
+priv fn safe_diff_secs(ends_at: i64, now: i64) -> u64 {
+    if ends_at <= now {
+        0
+    } else {
+        ends_at.to_u64() - now.to_u64()
+    }
+}
+
 /// Computes remaining seconds at `now_epoch_s` without mutating persisted state.
 pub fn effective_remaining(state: State, now_epoch_s: i64) -> u64 {
     match state.status {
-        .Running => {
-            if state.ends_at_epoch_s <= now_epoch_s {
-                0
-            } else {
-                (state.ends_at_epoch_s - now_epoch_s).to_u64()
-            }
-        }
+        .Running => safe_diff_secs(state.ends_at_epoch_s, now_epoch_s)
         .Idle | .Paused => state.remaining_secs
     }
 }
@@ -205,7 +225,7 @@ pub fn tick(state: State, cfg: Config, now_epoch_s: i64, today: str) -> TickResu
     match synced.status {
         .Idle => {
             let want = phase_duration_secs(safe, synced.phase)
-            if synced.remaining_secs != want {
+            if synced.remaining_secs != want || synced.ends_at_epoch_s != 0 {
                 let fixed = State { remaining_secs: want, ends_at_epoch_s: 0, ..synced }
                 return TickResult { state: fixed, event: .None, changed: true }
             }
@@ -213,22 +233,32 @@ pub fn tick(state: State, cfg: Config, now_epoch_s: i64, today: str) -> TickResu
         }
         .Paused => {
             let max_dur = phase_duration_secs(safe, synced.phase)
-            if synced.remaining_secs > max_dur {
-                let fixed = State { remaining_secs: max_dur, ..synced }
+            if synced.remaining_secs > max_dur || synced.ends_at_epoch_s != 0 {
+                let rem = if synced.remaining_secs > max_dur { max_dur } else { synced.remaining_secs }
+                let fixed = State { remaining_secs: rem, ends_at_epoch_s: 0, ..synced }
                 return TickResult { state: fixed, event: .None, changed: true }
             }
             TickResult { state: synced, event: .None, changed: day_changed }
         }
         .Running => {
             if now_epoch_s < synced.ends_at_epoch_s {
+                let max_dur = phase_duration_secs(safe, synced.phase)
+                if safe_diff_secs(synced.ends_at_epoch_s, now_epoch_s) > max_dur {
+                    let fixed = State {
+                        remaining_secs: max_dur
+                        ends_at_epoch_s: saturating_add_secs(now_epoch_s, max_dur)
+                        ..synced
+                    }
+                    return TickResult { state: fixed, event: .None, changed: true }
+                }
                 return TickResult { state: synced, event: .None, changed: day_changed }
             }
 
             // Current interval finished!
             match synced.phase {
                 .Work => {
-                    let completed = synced.completed_today + 1
-                    let cycle = synced.cycle_count + 1
+                    let completed = saturating_inc(synced.completed_today)
+                    let cycle = saturating_inc(synced.cycle_count)
                     let next_phase: Phase = if (cycle % safe.long_break_interval) == 0 {
                         .LongBreak
                     } else {
@@ -236,7 +266,7 @@ pub fn tick(state: State, cfg: Config, now_epoch_s: i64, today: str) -> TickResu
                     }
                     let next_dur = phase_duration_secs(safe, next_phase)
                     let (next_status, next_ends): (TimerStatus, i64) = if safe.auto_start_breaks {
-                        (.Running, now_epoch_s + next_dur.to_i64())
+                        (.Running, saturating_add_secs(now_epoch_s, next_dur))
                     } else {
                         (.Idle, 0)
                     }
@@ -258,7 +288,7 @@ pub fn tick(state: State, cfg: Config, now_epoch_s: i64, today: str) -> TickResu
                 .ShortBreak => {
                     let next_dur = phase_duration_secs(safe, .Work)
                     let (next_status, next_ends): (TimerStatus, i64) = if safe.auto_start_work {
-                        (.Running, now_epoch_s + next_dur.to_i64())
+                        (.Running, saturating_add_secs(now_epoch_s, next_dur))
                     } else {
                         (.Idle, 0)
                     }
@@ -276,7 +306,7 @@ pub fn tick(state: State, cfg: Config, now_epoch_s: i64, today: str) -> TickResu
                 .LongBreak => {
                     let next_dur = phase_duration_secs(safe, .Work)
                     let (next_status, next_ends): (TimerStatus, i64) = if safe.auto_start_work {
-                        (.Running, now_epoch_s + next_dur.to_i64())
+                        (.Running, saturating_add_secs(now_epoch_s, next_dur))
                     } else {
                         (.Idle, 0)
                     }
@@ -307,7 +337,7 @@ pub fn start(state: State, cfg: Config, now_epoch_s: i64, today: str) -> State {
             State {
                 status: .Running
                 remaining_secs: dur
-                ends_at_epoch_s: now_epoch_s + dur.to_i64()
+                ends_at_epoch_s: saturating_add_secs(now_epoch_s, dur)
                 ..ticked
             }
         }
@@ -320,7 +350,7 @@ pub fn start(state: State, cfg: Config, now_epoch_s: i64, today: str) -> State {
             State {
                 status: .Running
                 remaining_secs: dur
-                ends_at_epoch_s: now_epoch_s + dur.to_i64()
+                ends_at_epoch_s: saturating_add_secs(now_epoch_s, dur)
                 ..ticked
             }
         }
@@ -389,7 +419,7 @@ pub fn skip(state: State, cfg: Config, today: str) -> State {
     let (synced, _) = sync_day(state, today)
     let next_phase: Phase = match synced.phase {
         .Work => {
-            let next_pos = synced.cycle_count + 1
+            let next_pos = saturating_inc(synced.cycle_count)
             if (next_pos % safe.long_break_interval) == 0 {
                 .LongBreak
             } else {

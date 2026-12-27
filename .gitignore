@@ -10,6 +10,19 @@
 .blood-store/
 .blood/
 
+# Local runtime files & secrets (never commit to public repo)
+.env
+.env.*
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+config.json
+state.json
+pomodoro-config.json
+pomodoro-state.json
+*.rc
+
 # Editor / OS
 .DS_Store
 *~

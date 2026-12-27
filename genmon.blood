@@ -1,6 +1,6 @@
 namespace pomodoro
 
-/// Escapes special XML/Pango characters so dynamic strings never break Pango markup.
+/// Escapes special XML/Pango characters and strips unsafe ASCII control bytes.
 pub fn escape_markup(text: str) -> str {
     let out = std.bytes.Bytes.with_capacity(text.len())
     let raw = std.bytes.of_str(text)
@@ -15,7 +15,22 @@ pub fn escape_markup(text: str) -> str {
             out.push_str("&apos;")
         } else if b == '"' {
             out.push_str("&quot;")
+        } else if (b < 0x20 && b != '\n' && b != '\t') || b == 0x7f {
+            // Drop control bytes (including ESC/NUL/CR) from markup output.
+            ()
         } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Strips ASCII control characters (including ANSI ESC `0x1B`) before printing untrusted paths to a terminal.
+pub fn sanitize_terminal_text(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let raw = std.bytes.of_str(text)
+    for b in raw {
+        if b >= 0x20 && b != 0x7f {
             out.push_byte(b)
         }
     }
@@ -158,7 +173,7 @@ pub fn render_status(
     out.push("  Remaining: $mmss\n")
     out.push("  Today:     ${state.completed_today} completed (cycle $step/${safe.long_break_interval})\n")
     out.push("  Durations: ${safe.work_minutes}m work / ${safe.short_break_minutes}m short / ${safe.long_break_minutes}m long\n")
-    out.push("  Config:    $cfg_path\n")
-    out.push("  State:     $st_path\n")
+    out.push("  Config:    ${sanitize_terminal_text(cfg_path)}\n")
+    out.push("  State:     ${sanitize_terminal_text(st_path)}\n")
     out
 }
