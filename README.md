@@ -1,134 +1,86 @@
 # pomodoro-xfce
 
-A fast, zero-dependency Pomodoro timer widget for the **XFCE Panel** (`xfce4-genmon-plugin`) on Debian/Linux, written in [Blood](https://blood-lang.org).
+A lightweight Pomodoro timer widget for the **XFCE Panel** (`xfce4-genmon-plugin`), written in [Blood](https://blood-lang.org).
 
-## Features
-
-- **Native XFCE Panel Widget** via `xfce4-genmon-plugin` (Generic Monitor) with Pango color-coded states, pause indicator, daily completed badge, and rich hover tooltip.
-- **Click to Start / Pause** directly on the panel timer (`<txtclick>`), with optional 0ms instant refresh via `xfce4-panel --plugin-event`.
-- **Zero-Write 1-Second Polling**: stores wall-clock target timestamps (`ends_at_epoch_s`) instead of ticking a counter on disk every second, so countdowns stay drift-free across system sleep and only write atomically on state changes.
-- **Full CLI Controls** (`toggle`, `start`, `pause`, `reset`, `skip`, `status`, `config`) ready to bind to XFCE Keyboard Shortcuts.
-- **Configurable Durations & Local Daily Counter**: customizable work, short break, long break, and cycle interval with automatic midnight rollover in your local timezone.
-- **Desktop Notifications & Sound Chime**: triggers `notify-send` (`xfce4-notifyd`) and optional non-blocking audio chimes (`paplay` / `aplay`) when intervals finish.
-- **Built with Blood's Effect System**: explicit package capabilities (`caps: [.Clock, .Env, .Fs, .Process, .Stdio]`), atomic file writes, property-based state machine tests, and deterministic effect-injected tests.
-
-## Prerequisites (Debian / XFCE)
+## 1. Install (Debian / XFCE)
 
 ```bash
-# 1. Install Clang 16+ (required by Blood for native builds) and XFCE GenMon / notifications
+# Install Clang 16+ (required by Blood), XFCE Generic Monitor, and desktop notifications
 sudo apt install clang lld xfce4-genmon-plugin libnotify-bin
 
-# 2. Install the Blood toolchain
+# Install Blood (verifies SHA-256 checksums)
 curl -fsSL https://blood-lang.org/install.sh | sh
 export PATH="$HOME/.blood/bin:$PATH"
-```
 
-## Build & Install
-
-```bash
+# Clone, test, and install to ~/.local/bin/pomodoro-xfce
 git clone https://github.com/mehdignu/pomodoro-xfce.git
 cd pomodoro-xfce
 ./scripts/install-xfce.sh
 ```
 
-Or build manually with Blood:
+## 2. Add to Your XFCE Panel
 
-```bash
-blood build --release -o ~/.local/bin/pomodoro-xfce
-~/.local/bin/pomodoro-xfce config init
-```
-
-## Add to XFCE Panel (Generic Monitor)
-
-1. Right-click your XFCE panel → **Panel** → **Add New Items…**
-2. Select **Generic Monitor** and click **Add**.
-3. Right-click the new widget → **Properties**:
+1. Right-click your XFCE panel → **Panel** → **Add New Items…** → add **Generic Monitor**.
+2. Right-click the new widget → **Properties**:
    - **Command:** `/home/<your-user>/.local/bin/pomodoro-xfce render`
    - **Label:** unchecked
    - **Period (s):** `1.00`
-4. *(Optional)* Re-run `./scripts/install-xfce.sh` (or set `genmon_id` in `config.json`, e.g., `pomodoro-xfce config set genmon-id genmon-21`) so clicks and keyboard shortcuts refresh the panel instantaneously instead of waiting up to 1 second.
+3. *(Optional)* Run `./scripts/install-xfce.sh` once more so clicks and shortcuts refresh the panel immediately instead of waiting up to 1 second.
 
-## Recommended XFCE Keyboard Shortcuts
+## 3. How to Use
 
-In **Settings → Keyboard → Application Shortcuts**, you can bind commands such as:
+- **Click the timer** in your panel to start, pause, or resume.
+- **Hover** over it to see the current phase, remaining time, daily completed count, and cycle progress.
+- **Panel icons:** `🍅` Focus · `☕` Short break · `🌿` Long break · `⏸` Paused · `· N` Completed today.
+- **Alerts:** Sends a desktop notification and plays a sound chime when an interval finishes.
 
-| Action | Command |
+### CLI Commands
+
+| Command | Action |
 | --- | --- |
-| Start / Pause | `/home/<your-user>/.local/bin/pomodoro-xfce toggle` |
-| Reset current phase | `/home/<your-user>/.local/bin/pomodoro-xfce reset` |
-| Skip to next phase | `/home/<your-user>/.local/bin/pomodoro-xfce skip` |
+| `pomodoro-xfce toggle` | Start/resume if stopped, pause if running |
+| `pomodoro-xfce start` / `pause` | Explicitly start or pause |
+| `pomodoro-xfce reset [--all]` | Reset current phase (`--all` also resets cycle) |
+| `pomodoro-xfce skip` | Jump to the next phase (work ↔ break) |
+| `pomodoro-xfce status` | Print current status and file paths |
+| `pomodoro-xfce config` | Show active JSON config (`config path` prints path) |
 
-## CLI Reference
+### Keyboard Shortcuts (Optional)
 
-```text
-pomodoro-xfce [render] [--bin PATH]   Output XFCE GenMon XML (default)
-pomodoro-xfce toggle                  Start/resume if stopped, pause if running
-pomodoro-xfce start                   Start or resume the current interval
-pomodoro-xfce pause                   Pause a running interval
-pomodoro-xfce reset [--all]           Reset current phase (--all resets cycle)
-pomodoro-xfce skip                    Skip to next phase (work <-> break)
-pomodoro-xfce status                  Print human-readable timer status
-pomodoro-xfce config                  Print effective JSON configuration
-pomodoro-xfce config init             Write default config.json if absent
-pomodoro-xfce config path             Print config.json path
-pomodoro-xfce config set KEY VALUE    Update a config option and save
-```
+In **XFCE Settings → Keyboard → Application Shortcuts**, bind:
+- `/home/<your-user>/.local/bin/pomodoro-xfce toggle` — Start / Pause
+- `/home/<your-user>/.local/bin/pomodoro-xfce reset` — Reset
+- `/home/<your-user>/.local/bin/pomodoro-xfce skip` — Skip phase
 
-Examples:
+## 4. Configure
+
+Update settings via CLI or edit `~/.config/pomodoro-xfce/config.json` directly:
 
 ```bash
-pomodoro-xfce config set work 50
-pomodoro-xfce config set short-break 10
-pomodoro-xfce config set long-break 20
-pomodoro-xfce config set auto-start-breaks true
-pomodoro-xfce config set sound false
+pomodoro-xfce config set work 50                # Focus minutes (default: 25)
+pomodoro-xfce config set short-break 10         # Short break minutes (default: 5)
+pomodoro-xfce config set long-break 20          # Long break minutes (default: 15)
+pomodoro-xfce config set interval 4             # Focus sessions before long break
+pomodoro-xfce config set auto-start-breaks true # Auto-start breaks (default: false)
+pomodoro-xfce config set auto-start-work false  # Auto-start focus (default: false)
+pomodoro-xfce config set notifications true     # Desktop notifications (default: true)
+pomodoro-xfce config set sound false            # Sound chime (default: true)
+pomodoro-xfce config set show-count true        # Show daily count in panel (default: true)
 ```
 
-## Configuration & State Files
-
-Paths follow the XDG Base Directory Specification (overridable via `POMODORO_XFCE_CONFIG` and `POMODORO_XFCE_STATE`):
-
+Files (XDG-compliant, overridable via `POMODORO_XFCE_CONFIG` and `POMODORO_XFCE_STATE`):
 - **Config:** `~/.config/pomodoro-xfce/config.json`
 - **State:** `~/.local/state/pomodoro-xfce/state.json`
 
-Default `config.json`:
+## Security & Testing
 
-```json
-{
-  "work_minutes": 25,
-  "short_break_minutes": 5,
-  "long_break_minutes": 15,
-  "long_break_interval": 4,
-  "auto_start_breaks": false,
-  "auto_start_work": false,
-  "notifications": true,
-  "sound_enabled": true,
-  "work_done_sound": "/usr/share/sounds/freedesktop/stereo/complete.oga",
-  "break_done_sound": "/usr/share/sounds/freedesktop/stereo/bell.oga",
-  "genmon_id": "",
-  "show_daily_count": true,
-  "color_work": "#FF6B6B",
-  "color_short_break": "#4ECDC4",
-  "color_long_break": "#74B9FF",
-  "color_paused": "#FDCB6E",
-  "color_idle": "#B2BEC3"
-}
-```
-
-## Security
-
-- **Zero network / zero FFI / zero third-party deps:** `package.blood` restricts host capabilities to `[.Clock, .Env, .Fs, .Process, .Stdio]` with no external packages or `unsafe` FFI.
-- **No shell invocation (`sh -c` is never used):** desktop notifications (`notify-send`), detached audio playback (`paplay`/`aplay`), and panel refreshes (`xfce4-panel`) are spawned directly via `posix_spawn`, preferring absolute `/usr/bin/*` paths with `--` option terminators to resist `$PATH` hijacking and flag injection.
-- **Strict input validation:** GenMon plugin IDs (`[A-Za-z0-9_-]{1,64}`), Pango hex colors (`#RGB`/`#RRGGBB`/`#RRGGBBAA`), audio file paths (absolute, no `..`, no control bytes), and `<txtclick>` binary paths (no `<`, `>`, or control bytes) are validated against injection and tag breakout.
-- **Safe file I/O:** `config.json` and `state.json` are read via `read_regular_bounded_nofollow` (`O_NOFOLLOW | O_NONBLOCK`, 64 KiB cap — resisting symlink, FIFO, and OOM attacks) and written atomically with owner-only (`0600`) permissions.
-
-## Development & Testing
+- **Minimal surface:** Zero network access, zero FFI/unsafe code, zero third-party packages (`caps: [.Clock, .Env, .Fs, .Process, .Stdio]`).
+- **Hardened execution:** No shell (`sh -c`) calls; system helpers are invoked directly with `--` terminators and validated inputs. Config/state reads refuse symlinks/FIFOs (64 KiB cap) and write atomically with `0600` permissions.
 
 ```bash
-blood check                              # Type, ownership, effect, and capability check
-blood lint                               # Static lint checks
-blood test                               # Full native + VM test suite (requires Clang 16+)
-blood test --engine vm --skip-tag native --seeds 0:100  # Pure + property tests in Blood VM (no Clang needed)
+blood check && blood lint
+blood test                                           # Full suite (requires Clang 16+)
+blood test --engine vm --skip-tag native             # Pure + property tests without Clang
 ```
 
 ## License
