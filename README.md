@@ -72,6 +72,16 @@ Files (XDG-compliant, overridable via `POMODORO_XFCE_CONFIG` and `POMODORO_XFCE_
 - **Config:** `~/.config/pomodoro-xfce/config.json`
 - **State:** `~/.local/state/pomodoro-xfce/state.json`
 
+## 5. Uninstall
+
+Remove the panel widget (right-click it → **Remove**) and run:
+
+```bash
+./scripts/uninstall-xfce.sh
+```
+
+This removes `~/.local/bin/pomodoro-xfce` along with the config and state files/directories cleanly (pass `--dry-run` to preview or `--keep-config` to keep `config.json`). If you added XFCE keyboard shortcuts, remove them in **Settings → Keyboard → Application Shortcuts**.
+
 ## Security & Testing
 
 - **Minimal surface:** Zero network access, zero FFI/unsafe code, zero third-party packages (`caps: [.Clock, .Env, .Fs, .Process, .Stdio]`).
