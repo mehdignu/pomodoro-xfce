@@ -40,6 +40,7 @@ pub struct Config {
     pub work_done_sound: str = "/usr/share/sounds/freedesktop/stereo/complete.oga"
     pub break_done_sound: str = "/usr/share/sounds/freedesktop/stereo/bell.oga"
     pub genmon_id: str = ""
+    pub click_action: str = "toggle"
     pub show_daily_count: bool = true
     pub color_work: str = "#FF6B6B"
     pub color_short_break: str = "#4ECDC4"
@@ -91,6 +92,7 @@ pub fn Config.sanitized(cfg: Config) -> Config {
         work_done_sound: cfg.work_done_sound.clone()
         break_done_sound: cfg.break_done_sound.clone()
         genmon_id: cfg.genmon_id.clone()
+        click_action: if cfg.click_action == "gui" { "gui" } else { "toggle" }
         show_daily_count: cfg.show_daily_count
         color_work: cfg.color_work.clone()
         color_short_break: cfg.color_short_break.clone()

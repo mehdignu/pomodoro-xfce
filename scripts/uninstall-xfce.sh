@@ -32,6 +32,8 @@ done
 
 INSTALL_DIR="${INSTALL_DIR:-$HOME/.local/bin}"
 BIN_PATH="$INSTALL_DIR/pomodoro-xfce"
+UI_BIN_PATH="$INSTALL_DIR/pomodoro-xfce-ui"
+DESKTOP_PATH="${XDG_DATA_HOME:-$HOME/.local/share}/applications/pomodoro-xfce.desktop"
 
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/pomodoro-xfce"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/pomodoro-xfce"
@@ -88,8 +90,10 @@ safe_rmdir_empty() {
     fi
 }
 
-# 1. Remove installed binary
+# 1. Remove installed binaries and desktop menu entry
 safe_rm_file "$BIN_PATH"
+safe_rm_file "$UI_BIN_PATH"
+safe_rm_file "$DESKTOP_PATH"
 
 # 2. Remove state file & empty state directory
 safe_rm_file "$STATE_FILE"

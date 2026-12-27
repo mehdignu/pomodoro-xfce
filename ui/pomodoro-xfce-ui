@@ -1,0 +1,571 @@
+#!/usr/bin/env python3
+"""Native GTK3 companion GUI for pomodoro-xfce.
+
+All timer state, validation, desktop alerts, and atomic 0600 file persistence
+remain inside the Blood `pomodoro-xfce` binary; this UI only reads
+`status --json` and dispatches explicit subcommands with shell=False.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+from typing import Any
+
+MAX_JSON_BYTES = 65536
+SUBPROCESS_TIMEOUT_SECS = 3.0
+APP_ID = "io.github.mehdignu.PomodoroXfce"
+
+HEX_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
+
+DEFAULT_COLORS = {
+    "Idle": "#B2BEC3",
+    "Paused": "#FDCB6E",
+    "Work": "#FF6B6B",
+    "ShortBreak": "#4ECDC4",
+    "LongBreak": "#74B9FF",
+}
+
+
+def is_safe_hex_color(value: Any) -> bool:
+    """Validates strict CSS hex colors (#RGB, #RRGGBB, or #RRGGBBAA)."""
+    return isinstance(value, str) and bool(HEX_COLOR_RE.match(value))
+
+
+def pick_accent_color(snapshot: dict[str, Any]) -> str:
+    """Selects a validated accent hex color for the current phase/status."""
+    cfg = snapshot.get("config") if isinstance(snapshot.get("config"), dict) else {}
+    status = snapshot.get("status", "Idle")
+    phase = snapshot.get("phase", "Work")
+
+    if status == "Idle":
+        candidate = cfg.get("color_idle")
+        fallback = DEFAULT_COLORS["Idle"]
+    elif status == "Paused":
+        candidate = cfg.get("color_paused")
+        fallback = DEFAULT_COLORS["Paused"]
+    else:
+        key_map = {
+            "Work": ("color_work", DEFAULT_COLORS["Work"]),
+            "ShortBreak": ("color_short_break", DEFAULT_COLORS["ShortBreak"]),
+            "LongBreak": ("color_long_break", DEFAULT_COLORS["LongBreak"]),
+        }
+        key, fallback = key_map.get(phase, ("color_work", DEFAULT_COLORS["Work"]))
+        candidate = cfg.get(key)
+
+    return candidate if is_safe_hex_color(candidate) else fallback
+
+
+def compute_progress_fraction(remaining_secs: Any, duration_secs: Any) -> float:
+    """Computes elapsed progress in [0.0, 1.0] safely."""
+    if not isinstance(remaining_secs, (int, float)) or not isinstance(duration_secs, (int, float)):
+        return 0.0
+    if duration_secs <= 0:
+        return 0.0
+    elapsed = max(0.0, min(float(duration_secs), float(duration_secs) - float(remaining_secs)))
+    return max(0.0, min(1.0, elapsed / float(duration_secs)))
+
+
+def is_safe_executable(path: str) -> bool:
+    """Checks that `path` is an absolute, regular, executable file not writable by others."""
+    if not path or not os.path.isabs(path):
+        return False
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    if not os.access(path, os.X_OK):
+        return False
+    # Refuse world-writable binaries.
+    if (st.st_mode & stat.S_IWOTH) != 0:
+        return False
+    # Allow binaries owned by current user or root (0).
+    if hasattr(os, "geteuid") and st.st_uid not in (os.geteuid(), 0):
+        return False
+    return True
+
+
+def resolve_backend_bin(script_path: str | None = None) -> str:
+    """Resolves the absolute path to the `pomodoro-xfce` Blood binary safely."""
+    candidates: list[str] = []
+
+    override = os.environ.get("POMODORO_XFCE_BIN", "").strip()
+    if override:
+        candidates.append(override)
+
+    ref_script = script_path if script_path is not None else __file__
+    try:
+        sibling_dir = os.path.dirname(os.path.realpath(ref_script))
+        if sibling_dir:
+            candidates.append(os.path.join(sibling_dir, "pomodoro-xfce"))
+    except OSError:
+        pass
+
+    home = os.environ.get("HOME", "")
+    if home:
+        candidates.append(os.path.join(home, ".local", "bin", "pomodoro-xfce"))
+
+    for cand in candidates:
+        if is_safe_executable(cand):
+            return cand
+
+    raise FileNotFoundError(
+        "Could not locate a safe executable 'pomodoro-xfce' binary. "
+        "Run ./scripts/install-xfce.sh first."
+    )
+
+
+def parse_status_json(raw: str) -> dict[str, Any]:
+    """Parses and bounds-checks JSON output from `pomodoro-xfce status --json`."""
+    if len(raw.encode("utf-8", errors="replace")) > MAX_JSON_BYTES:
+        raise ValueError("status payload exceeds maximum allowed size")
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError("status payload must be a JSON object")
+    return data
+
+
+def diff_config_updates(current_cfg: dict[str, Any], desired: dict[str, Any]) -> list[tuple[str, str]]:
+    """Returns `(cli_key, cli_value)` pairs only for settings that actually changed."""
+    mapping = [
+        ("work_minutes", "work"),
+        ("short_break_minutes", "short-break"),
+        ("long_break_minutes", "long-break"),
+        ("long_break_interval", "interval"),
+        ("notifications", "notifications"),
+        ("sound_enabled", "sound"),
+        ("auto_start_breaks", "auto-start-breaks"),
+        ("auto_start_work", "auto-start-work"),
+        ("show_daily_count", "show-count"),
+        ("click_action", "click-action"),
+    ]
+    updates: list[tuple[str, str]] = []
+    for json_key, cli_key in mapping:
+        if json_key not in desired:
+            continue
+        new_val = desired[json_key]
+        old_val = current_cfg.get(json_key)
+        if new_val != old_val:
+            if isinstance(new_val, bool):
+                cli_val = "true" if new_val else "false"
+            else:
+                cli_val = str(new_val)
+            updates.append((cli_key, cli_val))
+    return updates
+
+
+class PomodoroBackend:
+    """Thin subprocess bridge to the Blood `pomodoro-xfce` binary (never uses a shell)."""
+
+    def __init__(self, bin_path: str) -> None:
+        self.bin_path = bin_path
+
+    def run(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [self.bin_path, *args],
+            shell=False,
+            capture_output=True,
+            text=True,
+            timeout=SUBPROCESS_TIMEOUT_SECS,
+            check=False,
+        )
+
+    def fetch_status(self) -> dict[str, Any]:
+        proc = self.run("status", "--json")
+        if proc.returncode != 0:
+            err = (proc.stderr or "").strip() or f"exit code {proc.returncode}"
+            raise RuntimeError(f"pomodoro-xfce failed: {err}")
+        return parse_status_json(proc.stdout)
+
+    def action(self, *args: str) -> None:
+        proc = self.run(*args)
+        if proc.returncode != 0:
+            err = (proc.stderr or "").strip() or f"exit code {proc.returncode}"
+            raise RuntimeError(err)
+
+
+def launch_gui() -> int:
+    import gi
+
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
+    from gi.repository import Gdk, GLib, Gtk
+
+    BASE_CSS = b"""
+    .pomo-phase {
+        font-size: 15px;
+        font-weight: 700;
+    }
+    .pomo-badge {
+        font-size: 11px;
+        font-weight: 600;
+        padding: 2px 8px;
+        border-radius: 999px;
+        background-color: alpha(currentColor, 0.14);
+    }
+    .pomo-timer {
+        font-size: 48px;
+        font-weight: 700;
+        font-feature-settings: "tnum";
+        margin-top: 6px;
+        margin-bottom: 6px;
+    }
+    .pomo-meta {
+        font-size: 12px;
+        opacity: 0.80;
+    }
+    .pomo-feedback {
+        font-size: 11px;
+        opacity: 0.85;
+    }
+    progressbar trough, progressbar progress {
+        min-height: 7px;
+        border-radius: 999px;
+    }
+    """
+
+    class PomodoroWindow(Gtk.ApplicationWindow):
+        def __init__(self, app: Gtk.Application, backend: PomodoroBackend) -> None:
+            super().__init__(application=app, title="Pomodoro Timer")
+            self.backend = backend
+            self.last_config: dict[str, Any] = {}
+            self.timer_source_id: int | None = None
+            self.feedback_source_id: int | None = None
+
+            self.set_default_size(340, -1)
+            self.set_resizable(False)
+            self.set_icon_name("appointment-soon")
+            self.set_position(Gtk.WindowPosition.CENTER)
+
+            screen = Gdk.Screen.get_default()
+            if screen is not None:
+                base_provider = Gtk.CssProvider()
+                base_provider.load_from_data(BASE_CSS)
+                Gtk.StyleContext.add_provider_for_screen(
+                    screen, base_provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+                )
+
+            self.accent_provider = Gtk.CssProvider()
+            self._build_ui()
+            self.connect("key-press-event", self._on_key_press)
+            self.connect("destroy", self._on_destroy)
+
+            self._refresh()
+            self.timer_source_id = GLib.timeout_add_seconds(1, self._on_tick)
+
+        def _build_ui(self) -> None:
+            root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+            root.set_border_width(18)
+            self.add(root)
+
+            # Header row: Phase label + status badge
+            header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            self.phase_label = Gtk.Label(label="🍅 Focus")
+            self.phase_label.set_xalign(0.0)
+            self.phase_label.get_style_context().add_class("pomo-phase")
+            header.pack_start(self.phase_label, True, True, 0)
+
+            self.status_badge = Gtk.Label(label="Ready")
+            self.status_badge.get_style_context().add_class("pomo-badge")
+            header.pack_end(self.status_badge, False, False, 0)
+            root.pack_start(header, False, False, 0)
+
+            # Countdown display
+            self.timer_label = Gtk.Label(label="25:00")
+            timer_ctx = self.timer_label.get_style_context()
+            timer_ctx.add_class("pomo-timer")
+            timer_ctx.add_provider(self.accent_provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            root.pack_start(self.timer_label, False, False, 0)
+
+            # Progress bar
+            self.progress_bar = Gtk.ProgressBar()
+            self.progress_bar.set_fraction(0.0)
+            root.pack_start(self.progress_bar, False, False, 0)
+
+            # Daily count & cycle summary
+            self.meta_label = Gtk.Label(label="Completed today: 0  ·  Cycle: 0 / 4")
+            self.meta_label.get_style_context().add_class("pomo-meta")
+            root.pack_start(self.meta_label, False, False, 0)
+
+            # Primary control buttons
+            controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            controls.set_homogeneous(False)
+
+            self.toggle_btn = Gtk.Button(label="Start")
+            self.toggle_btn.get_style_context().add_class("suggested-action")
+            self.toggle_btn.set_tooltip_text("Start, pause, or resume (Space)")
+            self.toggle_btn.connect("clicked", lambda _w: self._run_action("toggle"))
+            controls.pack_start(self.toggle_btn, True, True, 0)
+
+            self.reset_btn = Gtk.Button(label="Reset")
+            self.reset_btn.set_tooltip_text("Reset current phase (R)")
+            self.reset_btn.connect("clicked", lambda _w: self._run_action("reset"))
+            controls.pack_start(self.reset_btn, False, False, 0)
+
+            self.skip_btn = Gtk.Button(label="Skip")
+            self.skip_btn.set_tooltip_text("Skip to next phase (S)")
+            self.skip_btn.connect("clicked", lambda _w: self._run_action("skip"))
+            controls.pack_start(self.skip_btn, False, False, 0)
+
+            root.pack_start(controls, False, False, 2)
+
+            # Secondary bar: Reset Cycle + transient feedback
+            sub_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            self.reset_all_btn = Gtk.Button(label="Reset Cycle")
+            self.reset_all_btn.set_relief(Gtk.ReliefStyle.NONE)
+            self.reset_all_btn.set_tooltip_text("Return to Focus and reset cycle counter")
+            self.reset_all_btn.connect("clicked", lambda _w: self._run_action("reset", "--all"))
+            sub_row.pack_start(self.reset_all_btn, False, False, 0)
+
+            self.feedback_label = Gtk.Label(label="")
+            self.feedback_label.set_xalign(1.0)
+            self.feedback_label.get_style_context().add_class("pomo-feedback")
+            sub_row.pack_end(self.feedback_label, True, True, 0)
+            root.pack_start(sub_row, False, False, 0)
+
+            root.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 0)
+
+            # Collapsible Settings panel
+            self.settings_expander = Gtk.Expander(label="Settings")
+            self.settings_expander.set_expanded(False)
+            self.settings_expander.connect("notify::expanded", self._on_expander_toggled)
+
+            settings_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+            settings_box.set_margin_top(8)
+
+            grid = Gtk.Grid()
+            grid.set_row_spacing(6)
+            grid.set_column_spacing(12)
+
+            self.work_spin = self._add_spin_row(grid, 0, "Focus (min)", 25, 1, 1440)
+            self.short_spin = self._add_spin_row(grid, 1, "Short break (min)", 5, 1, 1440)
+            self.long_spin = self._add_spin_row(grid, 2, "Long break (min)", 15, 1, 1440)
+            self.interval_spin = self._add_spin_row(grid, 3, "Long break every", 4, 1, 100)
+
+            self.notify_switch = self._add_switch_row(grid, 4, "Desktop notifications", True)
+            self.sound_switch = self._add_switch_row(grid, 5, "Sound chime", True)
+            self.auto_breaks_switch = self._add_switch_row(grid, 6, "Auto-start breaks", False)
+            self.auto_work_switch = self._add_switch_row(grid, 7, "Auto-start focus", False)
+            self.show_count_switch = self._add_switch_row(grid, 8, "Show count in panel", True)
+            self.panel_gui_switch = self._add_switch_row(grid, 9, "Open GUI on panel click", False)
+
+            settings_box.pack_start(grid, False, False, 0)
+
+            apply_btn = Gtk.Button(label="Apply Settings")
+            apply_btn.connect("clicked", self._on_apply_settings)
+            settings_box.pack_start(apply_btn, False, False, 2)
+
+            self.settings_expander.add(settings_box)
+            root.pack_start(self.settings_expander, False, False, 0)
+
+        def _add_spin_row(
+            self, grid: Gtk.Grid, row: int, label_text: str, value: int, lo: int, hi: int
+        ) -> Gtk.SpinButton:
+            lbl = Gtk.Label(label=label_text)
+            lbl.set_xalign(0.0)
+            lbl.set_hexpand(True)
+            spin = Gtk.SpinButton.new_with_range(lo, hi, 1)
+            spin.set_numeric(True)
+            spin.set_value(value)
+            grid.attach(lbl, 0, row, 1, 1)
+            grid.attach(spin, 1, row, 1, 1)
+            return spin
+
+        def _add_switch_row(
+            self, grid: Gtk.Grid, row: int, label_text: str, active: bool
+        ) -> Gtk.Switch:
+            lbl = Gtk.Label(label=label_text)
+            lbl.set_xalign(0.0)
+            lbl.set_hexpand(True)
+            sw = Gtk.Switch()
+            sw.set_active(active)
+            sw.set_halign(Gtk.Align.END)
+            grid.attach(lbl, 0, row, 1, 1)
+            grid.attach(sw, 1, row, 1, 1)
+            return sw
+
+        def _set_feedback(self, text: str) -> None:
+            self.feedback_label.set_text(text)
+            if self.feedback_source_id is not None:
+                GLib.source_remove(self.feedback_source_id)
+                self.feedback_source_id = None
+            if text:
+                self.feedback_source_id = GLib.timeout_add_seconds(3, self._clear_feedback)
+
+        def _clear_feedback(self) -> bool:
+            self.feedback_label.set_text("")
+            self.feedback_source_id = None
+            return False
+
+        def _sync_settings_widgets(self, cfg: dict[str, Any]) -> None:
+            self.work_spin.set_value(int(cfg.get("work_minutes", 25)))
+            self.short_spin.set_value(int(cfg.get("short_break_minutes", 5)))
+            self.long_spin.set_value(int(cfg.get("long_break_minutes", 15)))
+            self.interval_spin.set_value(int(cfg.get("long_break_interval", 4)))
+            self.notify_switch.set_active(bool(cfg.get("notifications", True)))
+            self.sound_switch.set_active(bool(cfg.get("sound_enabled", True)))
+            self.auto_breaks_switch.set_active(bool(cfg.get("auto_start_breaks", False)))
+            self.auto_work_switch.set_active(bool(cfg.get("auto_start_work", False)))
+            self.show_count_switch.set_active(bool(cfg.get("show_daily_count", True)))
+            self.panel_gui_switch.set_active(cfg.get("click_action", "toggle") == "gui")
+
+        def _apply_accent(self, hex_color: str) -> None:
+            if not is_safe_hex_color(hex_color):
+                return
+            css = f".pomo-timer {{ color: {hex_color}; }}".encode("ascii")
+            self.accent_provider.load_from_data(css)
+
+        def _refresh(self, force_settings_sync: bool = False) -> None:
+            try:
+                snap = self.backend.fetch_status()
+            except Exception as exc:
+                self.status_badge.set_text("Error")
+                self._set_feedback(str(exc)[:60])
+                return
+
+            phase_icon = str(snap.get("phase_icon", "🍅"))
+            phase_label = str(snap.get("phase_label", "Focus"))
+            status = str(snap.get("status", "Idle"))
+            status_label = str(snap.get("status_label", "Ready"))
+            formatted = str(snap.get("formatted_time", "25:00"))
+            completed = int(snap.get("completed_today", 0))
+            step = int(snap.get("cycle_step", 0))
+            interval = int(snap.get("long_break_interval", 4))
+
+            self.phase_label.set_text(f"{phase_icon} {phase_label}")
+            self.status_badge.set_text(status_label)
+            self.timer_label.set_text(formatted)
+            self._apply_accent(pick_accent_color(snap))
+
+            frac = compute_progress_fraction(
+                snap.get("remaining_secs", 0), snap.get("duration_secs", 1)
+            )
+            self.progress_bar.set_fraction(frac)
+            self.meta_label.set_text(
+                f"Completed today: {completed}  ·  Cycle: {step} / {interval}"
+            )
+
+            toggle_ctx = self.toggle_btn.get_style_context()
+            if status == "Running":
+                self.toggle_btn.set_label("Pause")
+                toggle_ctx.remove_class("suggested-action")
+            elif status == "Paused":
+                self.toggle_btn.set_label("Resume")
+                toggle_ctx.add_class("suggested-action")
+            else:
+                self.toggle_btn.set_label("Start")
+                toggle_ctx.add_class("suggested-action")
+
+            cfg = snap.get("config")
+            if isinstance(cfg, dict):
+                self.last_config = cfg
+                if force_settings_sync or not self.settings_expander.get_expanded():
+                    self._sync_settings_widgets(cfg)
+
+        def _on_tick(self) -> bool:
+            self._refresh()
+            return True
+
+        def _run_action(self, *args: str) -> None:
+            try:
+                self.backend.action(*args)
+            except Exception as exc:
+                self._set_feedback(str(exc)[:60])
+                return
+            self._refresh()
+
+        def _on_expander_toggled(self, expander: Gtk.Expander, _pspec: Any) -> None:
+            if expander.get_expanded() and self.last_config:
+                self._sync_settings_widgets(self.last_config)
+
+        def _on_apply_settings(self, _btn: Gtk.Button) -> None:
+            desired = {
+                "work_minutes": self.work_spin.get_value_as_int(),
+                "short_break_minutes": self.short_spin.get_value_as_int(),
+                "long_break_minutes": self.long_spin.get_value_as_int(),
+                "long_break_interval": self.interval_spin.get_value_as_int(),
+                "notifications": self.notify_switch.get_active(),
+                "sound_enabled": self.sound_switch.get_active(),
+                "auto_start_breaks": self.auto_breaks_switch.get_active(),
+                "auto_start_work": self.auto_work_switch.get_active(),
+                "show_daily_count": self.show_count_switch.get_active(),
+                "click_action": "gui" if self.panel_gui_switch.get_active() else "toggle",
+            }
+            updates = diff_config_updates(self.last_config, desired)
+            if not updates:
+                self._set_feedback("No changes")
+                return
+            try:
+                for key, val in updates:
+                    self.backend.action("config", "set", key, val)
+            except Exception as exc:
+                self._set_feedback(str(exc)[:60])
+                return
+            self._refresh(force_settings_sync=True)
+            self._set_feedback("Settings saved")
+
+        def _on_key_press(self, _widget: Gtk.Widget, event: Gdk.EventKey) -> bool:
+            keyval = event.keyval
+            state = event.state & Gtk.accelerator_get_default_mod_mask()
+            if keyval == Gdk.KEY_Escape or (
+                state == Gdk.ModifierType.CONTROL_MASK and keyval in (Gdk.KEY_q, Gdk.KEY_Q)
+            ):
+                self.close()
+                return True
+            # Do not steal typing keys while focused on a spin entry.
+            if isinstance(self.get_focus(), Gtk.Editable):
+                return False
+            if keyval == Gdk.KEY_space:
+                self._run_action("toggle")
+                return True
+            if keyval in (Gdk.KEY_r, Gdk.KEY_R):
+                self._run_action("reset")
+                return True
+            if keyval in (Gdk.KEY_s, Gdk.KEY_S):
+                self._run_action("skip")
+                return True
+            return False
+
+        def _on_destroy(self, _widget: Gtk.Widget) -> None:
+            if self.timer_source_id is not None:
+                GLib.source_remove(self.timer_source_id)
+                self.timer_source_id = None
+            if self.feedback_source_id is not None:
+                GLib.source_remove(self.feedback_source_id)
+                self.feedback_source_id = None
+
+    class PomodoroApp(Gtk.Application):
+        def __init__(self, backend: PomodoroBackend) -> None:
+            super().__init__(application_id=APP_ID)
+            self.backend = backend
+            self.window: PomodoroWindow | None = None
+
+        def do_activate(self) -> None:
+            if self.window is None:
+                self.window = PomodoroWindow(self, self.backend)
+                self.window.connect("destroy", self._on_win_closed)
+                self.window.show_all()
+            else:
+                self.window.present()
+
+        def _on_win_closed(self, _win: Gtk.Widget) -> None:
+            self.window = None
+
+    try:
+        bin_path = resolve_backend_bin()
+    except FileNotFoundError as exc:
+        print(f"pomodoro-xfce-ui: {exc}", file=sys.stderr)
+        return 1
+
+    app = PomodoroApp(PomodoroBackend(bin_path))
+    return int(app.run(sys.argv))
+
+
+if __name__ == "__main__":
+    raise SystemExit(launch_gui())

@@ -58,7 +58,13 @@ jobs:
             exit 1
           fi
 
-          # 3. Verify no private keys, API tokens, or personal emails were committed (fail-closed on grep errors).
+          # 3. Verify GTK3 UI uses no shell execution, dynamic eval, or network modules.
+          if grep -En 'shell[[:space:]]*=[[:space:]]*True|\beval\(|\bexec\(|import[[:space:]]+(urllib|http|socket|requests|pickle)|from[[:space:]]+(urllib|http|socket|requests|pickle)' ui/pomodoro-xfce-ui; then
+            echo "error: forbidden shell/eval/network construct found in ui/pomodoro-xfce-ui" >&2
+            exit 1
+          fi
+
+          # 4. Verify no private keys, API tokens, or personal emails were committed (fail-closed on grep errors).
           set +e
           git grep -En -e '-----BEGIN [A-Z ]*PRIVATE KEY-----|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' -- . ':!*.lock'
           rc=$?
@@ -70,6 +76,12 @@ jobs:
             echo "error: secret-leak scan failed unexpectedly (exit $rc)" >&2
             exit 1
           fi
+
+      - name: Check Python GUI syntax and run UI unit tests
+        run: |
+          set -euo pipefail
+          python3 -m py_compile ui/pomodoro-xfce-ui ui/test_ui.py
+          python3 -m unittest discover -s ui -p 'test_*.py' -v
 
       - name: Check shell script syntax and ShellCheck
         run: |
@@ -83,9 +95,12 @@ jobs:
           sandbox="$(mktemp -d)"
           trap 'rm -rf "$sandbox"' EXIT
 
-          mkdir -p "$sandbox/.local/bin" "$sandbox/.config/pomodoro-xfce" \
-                   "$sandbox/.local/state/pomodoro-xfce" "$sandbox/.config/xfce4/panel"
+          mkdir -p "$sandbox/.local/bin" "$sandbox/.local/share/applications" \
+                   "$sandbox/.config/pomodoro-xfce" "$sandbox/.local/state/pomodoro-xfce" \
+                   "$sandbox/.config/xfce4/panel"
           printf 'bin' > "$sandbox/.local/bin/pomodoro-xfce"
+          printf 'ui' > "$sandbox/.local/bin/pomodoro-xfce-ui"
+          printf '[Desktop Entry]\n' > "$sandbox/.local/share/applications/pomodoro-xfce.desktop"
           printf '{}' > "$sandbox/.config/pomodoro-xfce/config.json"
           printf '{}' > "$sandbox/.local/state/pomodoro-xfce/state.json"
           printf 'Command=/home/user/.local/bin/pomodoro-xfce render\n' > "$sandbox/.config/xfce4/panel/genmon-21.rc"
@@ -98,21 +113,29 @@ jobs:
           # Dry run removes nothing
           run_uninstall --dry-run
           test -f "$sandbox/.local/bin/pomodoro-xfce"
+          test -f "$sandbox/.local/bin/pomodoro-xfce-ui"
+          test -f "$sandbox/.local/share/applications/pomodoro-xfce.desktop"
           test -f "$sandbox/.config/pomodoro-xfce/config.json"
           test -f "$sandbox/.local/state/pomodoro-xfce/state.json"
 
-          # --keep-config removes binary + state, keeps config
+          # --keep-config removes binaries, desktop entry, and state; keeps config
           run_uninstall --keep-config
           test ! -e "$sandbox/.local/bin/pomodoro-xfce"
+          test ! -e "$sandbox/.local/bin/pomodoro-xfce-ui"
+          test ! -e "$sandbox/.local/share/applications/pomodoro-xfce.desktop"
           test ! -e "$sandbox/.local/state/pomodoro-xfce"
           test -f "$sandbox/.config/pomodoro-xfce/config.json"
 
           # Full uninstall leaves zero files or empty app dirs behind
           printf 'bin' > "$sandbox/.local/bin/pomodoro-xfce"
+          printf 'ui' > "$sandbox/.local/bin/pomodoro-xfce-ui"
+          printf '[Desktop Entry]\n' > "$sandbox/.local/share/applications/pomodoro-xfce.desktop"
           mkdir -p "$sandbox/.local/state/pomodoro-xfce"
           printf '{}' > "$sandbox/.local/state/pomodoro-xfce/state.json"
           run_uninstall
           test ! -e "$sandbox/.local/bin/pomodoro-xfce"
+          test ! -e "$sandbox/.local/bin/pomodoro-xfce-ui"
+          test ! -e "$sandbox/.local/share/applications/pomodoro-xfce.desktop"
           test ! -e "$sandbox/.config/pomodoro-xfce"
           test ! -e "$sandbox/.local/state/pomodoro-xfce"
 
@@ -231,6 +254,7 @@ jobs:
 
           run_bin reset --all
           run_bin render | grep -Fq "25:00"
+          run_bin status --json | grep -Fq '"formatted_time":"25:00"'
 
           # Verify owner-only permissions on created dirs (700) and files (600).
           test "$(stat -c '%a' "$tmp_dir/cfg/pomodoro-xfce")" = "700"

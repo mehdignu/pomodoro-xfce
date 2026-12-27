@@ -4,6 +4,9 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 INSTALL_DIR="${INSTALL_DIR:-$HOME/.local/bin}"
 BIN_PATH="$INSTALL_DIR/pomodoro-xfce"
+UI_BIN_PATH="$INSTALL_DIR/pomodoro-xfce-ui"
+APPS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+DESKTOP_PATH="$APPS_DIR/pomodoro-xfce.desktop"
 
 # Locate Blood compiler
 if command -v blood >/dev/null 2>&1; then
@@ -26,16 +29,20 @@ if ! command -v clang >/dev/null 2>&1 && [ -z "${BLOOD_CC:-}" ]; then
     exit 1
 fi
 
-mkdir -p "$INSTALL_DIR"
+mkdir -p "$INSTALL_DIR" "$APPS_DIR"
 
-# Refuse overwriting a symlink at the destination binary path.
-if [ -L "$BIN_PATH" ]; then
-    echo "error: refusing to overwrite symlink at $BIN_PATH" >&2
-    exit 1
-fi
+# Refuse overwriting symlinks at destination paths.
+for dst in "$BIN_PATH" "$UI_BIN_PATH" "$DESKTOP_PATH"; do
+    if [ -L "$dst" ]; then
+        echo "error: refusing to overwrite symlink at $dst" >&2
+        exit 1
+    fi
+done
 
 STAGE_BIN="$(mktemp "$INSTALL_DIR/.pomodoro-xfce.XXXXXX")"
-trap 'rm -f "$STAGE_BIN"' EXIT
+STAGE_UI="$(mktemp "$INSTALL_DIR/.pomodoro-xfce-ui.XXXXXX")"
+STAGE_DESKTOP="$(mktemp "$APPS_DIR/.pomodoro-xfce.desktop.XXXXXX")"
+trap 'rm -f -- "$STAGE_BIN" "$STAGE_UI" "$STAGE_DESKTOP"' EXIT
 
 echo "==> Checking, linting, and testing pomodoro-xfce..."
 (
@@ -43,12 +50,35 @@ echo "==> Checking, linting, and testing pomodoro-xfce..."
     "$BLOOD_BIN" check
     "$BLOOD_BIN" lint
     "$BLOOD_BIN" test
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -m unittest discover -s ui -p 'test_*.py'
+    fi
     echo "==> Building release binary -> $BIN_PATH"
     "$BLOOD_BIN" build --release -o "$STAGE_BIN"
 )
 
 chmod 0755 "$STAGE_BIN"
-mv -f "$STAGE_BIN" "$BIN_PATH"
+mv -f -- "$STAGE_BIN" "$BIN_PATH"
+
+cp -- "$REPO_ROOT/ui/pomodoro-xfce-ui" "$STAGE_UI"
+chmod 0755 "$STAGE_UI"
+mv -f -- "$STAGE_UI" "$UI_BIN_PATH"
+
+cat > "$STAGE_DESKTOP" <<EOF
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Pomodoro Timer
+GenericName=Pomodoro Focus Timer
+Comment=Control and configure the XFCE Pomodoro panel timer
+Exec=$UI_BIN_PATH
+Icon=appointment-soon
+Terminal=false
+Categories=Utility;GTK;
+StartupNotify=true
+EOF
+chmod 0644 "$STAGE_DESKTOP"
+mv -f -- "$STAGE_DESKTOP" "$DESKTOP_PATH"
 trap - EXIT
 
 # Keep newly created config directories/files owner-only.
@@ -78,7 +108,9 @@ if [ -n "$DETECTED_GENMON" ]; then
 fi
 
 echo ""
-echo "Installed: $BIN_PATH"
+echo "Installed CLI:     $BIN_PATH"
+echo "Installed GUI:     $UI_BIN_PATH"
+echo "Installed Desktop: $DESKTOP_PATH"
 "$BIN_PATH" version
 
 if [ -z "$DETECTED_GENMON" ]; then
@@ -92,5 +124,6 @@ Next steps to add the widget to your XFCE panel:
        Label:      (unchecked)
        Period (s): 1.00
   4. (Optional) Re-run this script once added to auto-enable 0ms instant click refresh!
+  5. Open the GUI anytime from Applications -> Accessories -> Pomodoro Timer.
 EOF
 fi

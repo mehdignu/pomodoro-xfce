@@ -23,6 +23,10 @@ pomodoro-config.json
 pomodoro-state.json
 *.rc
 
+# Python bytecode
+__pycache__/
+*.py[cod]
+
 # Editor / OS
 .DS_Store
 *~

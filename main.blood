@@ -103,6 +103,12 @@ pub fn apply_config_set(cfg: Config, key: str, value: str) -> Result<Config, str
         }
         return .Ok(Config { genmon_id: value.clone(), ..cfg.sanitized() })
     }
+    if key == "click-action" || key == "click_action" {
+        if value != "toggle" && value != "gui" {
+            return .Err("click-action must be 'toggle' or 'gui'")
+        }
+        return .Ok(Config { click_action: value.clone(), ..cfg.sanitized() })
+    }
     if key == "work-sound" || key == "work_done_sound" {
         if !value.is_empty() && !is_safe_sound_path(value) {
             return .Err("sound path must be an absolute path without '..' or control characters")
@@ -128,7 +134,7 @@ priv fn help_text() -> str {
     s.push("  pomodoro-xfce pause                   Pause a running interval\n")
     s.push("  pomodoro-xfce reset [--all]           Reset current phase (--all resets cycle)\n")
     s.push("  pomodoro-xfce skip                    Skip to next phase (work <-> break)\n")
-    s.push("  pomodoro-xfce status                  Print human-readable timer status\n")
+    s.push("  pomodoro-xfce status [--json]         Print timer status (or JSON snapshot)\n")
     s.push("  pomodoro-xfce config                  Print effective JSON configuration\n")
     s.push("  pomodoro-xfce config init             Write default config.json if absent\n")
     s.push("  pomodoro-xfce config path             Print config.json path\n")
@@ -138,7 +144,7 @@ priv fn help_text() -> str {
     s.push("Config keys for `config set`:\n")
     s.push("  work, short-break, long-break, interval, notifications, sound,\n")
     s.push("  auto-start-breaks, auto-start-work, show-count, genmon-id,\n")
-    s.push("  work-sound, break-sound\n")
+    s.push("  click-action, work-sound, break-sound\n")
     s
 }
 
@@ -211,8 +217,15 @@ pub fn run_cli(args: Vec<str>) -> u8 needs {
             let _ = persist_state(ticked.state)
         }
         dispatch_completion(ticked.event, cfg)
+        if args.len() >= 2 && args[1] == "--json" {
+            let snap = build_status_snapshot(ticked.state, cfg, now.epoch_s)
+            let body = std.json.encode(snap)
+            body.push("\n")
+            let _ = write_stdout(body)
+            return 0
+        }
         let out = render_status(ticked.state, cfg, now.epoch_s, config_path(), state_path())
-        write_stdout(out)
+        let _ = write_stdout(out)
         return 0
     }
 

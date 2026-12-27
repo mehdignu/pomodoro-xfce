@@ -107,6 +107,59 @@ priv fn active_color(state: State, cfg: Config) -> str {
     if is_safe_hex_color(candidate) { candidate } else { fallback }
 }
 
+/// Structured snapshot emitted by `pomodoro-xfce status --json` for the GTK3 GUI and external tools.
+@derive(Eq, std.Json)
+pub struct StatusSnapshot {
+    pub phase: Phase
+    pub phase_label: str
+    pub phase_icon: str
+    pub status: TimerStatus
+    pub status_label: str
+    pub remaining_secs: u64
+    pub duration_secs: u64
+    pub formatted_time: str
+    pub completed_today: u64
+    pub cycle_step: u64
+    pub long_break_interval: u64
+    pub config: Config
+}
+
+/// Builds a JSON-serializable snapshot of the current timer state and sanitized configuration.
+pub fn build_status_snapshot(state: State, cfg: Config, now_epoch_s: i64) -> StatusSnapshot {
+    let safe = cfg.sanitized()
+    let rem = effective_remaining(state, now_epoch_s)
+    let dur = phase_duration_secs(safe, state.phase)
+    StatusSnapshot {
+        phase: state.phase
+        phase_label: state.phase.label()
+        phase_icon: state.phase.icon()
+        status: state.status
+        status_label: state.status.label()
+        remaining_secs: rem
+        duration_secs: dur
+        formatted_time: format_mmss(rem)
+        completed_today: state.completed_today
+        cycle_step: cycle_step(state, safe)
+        long_break_interval: safe.long_break_interval
+        config: safe
+    }
+}
+
+/// Derives the sibling `pomodoro-xfce-ui` path from `self_bin` for optional `click_action = "gui"`.
+pub fn gui_bin_for(self_bin: str) -> str {
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(self_bin)?)
+    } catch {
+        std.NotFound {} => .None
+    }
+    if parent_opt is .Some(dir) {
+        if !dir.is_empty() && dir != "." {
+            return std.path.join(dir, "pomodoro-xfce-ui")
+        }
+    }
+    "pomodoro-xfce-ui"
+}
+
 /// Renders the XFCE `xfce4-genmon-plugin` pseudo-XML output (`<txt>`, `<txtclick>`, `<tool>`).
 pub fn render_genmon(state: State, cfg: Config, now_epoch_s: i64, self_bin: str) -> str {
     let safe = cfg.sanitized()
@@ -133,21 +186,30 @@ pub fn render_genmon(state: State, cfg: Config, now_epoch_s: i64, self_bin: str)
     let today_count = std.text.show(state.completed_today)
     let step = std.text.show(cycle_step(state, safe))
     let interval = std.text.show(safe.long_break_interval)
-    let click_hint = match state.status {
-        .Idle => "Click to start"
-        .Running => "Click to pause"
-        .Paused => "Click to resume"
+    let click_hint = if safe.click_action == "gui" {
+        "Click to open controls"
+    } else {
+        match state.status {
+            .Idle => "Click to start"
+            .Running => "Click to pause"
+            .Paused => "Click to resume"
+        }
     }
 
     let tool: str = "<b>Pomodoro Timer</b> — $phase_lbl ($status_lbl)\n"
     tool.push("Remaining: <b>$mmss</b>\n")
     tool.push("Today: <b>$today_count</b> completed · Cycle: $step/$interval\n")
-    tool.push("<i>$click_hint · CLI: pomodoro-xfce help</i>")
+    tool.push("<i>$click_hint · GUI: pomodoro-xfce-ui</i>")
 
     let out: str = "<txt>$txt</txt>\n"
     // GenMon parses <txtclick> literally without XML unescaping, so emit raw shell-quoted
-    // syntax only when `self_bin` passes strict tag-breakout and control-char validation.
-    if is_safe_click_path(self_bin) {
+    // syntax only when the target path passes strict tag-breakout and control-char validation.
+    if safe.click_action == "gui" {
+        let ui_bin = gui_bin_for(self_bin)
+        if is_safe_click_path(ui_bin) {
+            out.push("<txtclick>${shell_quote(ui_bin)}</txtclick>\n")
+        }
+    } else if is_safe_click_path(self_bin) {
         let click_cmd = "${shell_quote(self_bin)} toggle"
         out.push("<txtclick>$click_cmd</txtclick>\n")
     }
