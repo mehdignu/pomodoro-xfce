@@ -155,7 +155,7 @@ priv fn persist_state(state: State) -> bool needs { std.sys.Env, std.sys.Fs, std
         true
     } catch {
         std.sys.IoError { path, kind } => {
-            std.sys.Stdio.eprintln("pomodoro-xfce: failed to save state to $path ($kind)")
+            std.sys.Stdio.eprintln("pomodoro-xfce: failed to save state to ${sanitize_terminal_text(path)} ($kind)")
             false
         }
     }
@@ -271,7 +271,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs {
         return 0
     }
 
-    std.sys.Stdio.eprintln("pomodoro-xfce: unknown command '$cmd' (run `pomodoro-xfce help`)")
+    std.sys.Stdio.eprintln("pomodoro-xfce: unknown command '${sanitize_terminal_text(cmd)}' (run `pomodoro-xfce help`)")
     2
 }
 
@@ -283,20 +283,21 @@ priv fn run_config_cmd(args: Vec<str>) -> u8 needs {
     Alerts,
 } {
     let path = config_path()
+    let safe_path = sanitize_terminal_text(path)
     if args.len() == 1 {
         let cfg = try {
             load_config_strict()?
         } catch {
             std.sys.IoError { path: p, kind } => {
-                std.sys.Stdio.eprintln("pomodoro-xfce: cannot read $p ($kind)")
+                std.sys.Stdio.eprintln("pomodoro-xfce: cannot read ${sanitize_terminal_text(p)} ($kind)")
                 return 1
             }
             std.Malformed { .. } => {
-                std.sys.Stdio.eprintln("pomodoro-xfce: $path is not valid UTF-8")
+                std.sys.Stdio.eprintln("pomodoro-xfce: $safe_path is not valid UTF-8")
                 return 1
             }
             std.json.Bad { .. } => {
-                std.sys.Stdio.eprintln("pomodoro-xfce: invalid JSON in $path")
+                std.sys.Stdio.eprintln("pomodoro-xfce: invalid JSON in $safe_path")
                 return 1
             }
         }
@@ -308,13 +309,13 @@ priv fn run_config_cmd(args: Vec<str>) -> u8 needs {
 
     let sub = args[1].clone()
     if sub == "path" {
-        write_stdout("$path\n")
+        write_stdout("$safe_path\n")
         return 0
     }
 
     if sub == "init" {
         if std.sys.Fs.exists(path) ?? false {
-            write_stdout("Config already exists at $path\n")
+            write_stdout("Config already exists at $safe_path\n")
             return 0
         }
         let cfg = Config.defaults()
@@ -322,11 +323,11 @@ priv fn run_config_cmd(args: Vec<str>) -> u8 needs {
             save_config(cfg)?
         } catch {
             std.sys.IoError { path: p, kind } => {
-                std.sys.Stdio.eprintln("pomodoro-xfce: failed to write $p ($kind)")
+                std.sys.Stdio.eprintln("pomodoro-xfce: failed to write ${sanitize_terminal_text(p)} ($kind)")
                 return 1
             }
         }
-        write_stdout("Wrote default config to $path\n")
+        write_stdout("Wrote default config to $safe_path\n")
         return 0
     }
 
@@ -339,7 +340,7 @@ priv fn run_config_cmd(args: Vec<str>) -> u8 needs {
         let updated = match apply_config_set(current, args[2], args[3]) {
             .Ok(c) => c
             .Err(msg) => {
-                std.sys.Stdio.eprintln("pomodoro-xfce: $msg")
+                std.sys.Stdio.eprintln("pomodoro-xfce: ${sanitize_terminal_text(msg)}")
                 return 2
             }
         }
@@ -347,7 +348,7 @@ priv fn run_config_cmd(args: Vec<str>) -> u8 needs {
             save_config(updated)?
         } catch {
             std.sys.IoError { path: p, kind } => {
-                std.sys.Stdio.eprintln("pomodoro-xfce: failed to save $p ($kind)")
+                std.sys.Stdio.eprintln("pomodoro-xfce: failed to save ${sanitize_terminal_text(p)} ($kind)")
                 return 1
             }
         }
@@ -359,11 +360,13 @@ priv fn run_config_cmd(args: Vec<str>) -> u8 needs {
             let _ = persist_state(synced.state)
         }
         Alerts.refresh_panel(updated.genmon_id)
-        write_stdout("Updated ${args[2]} = ${args[3]} in $path\n")
+        let safe_k = sanitize_terminal_text(args[2])
+        let safe_v = sanitize_terminal_text(args[3])
+        write_stdout("Updated $safe_k = $safe_v in $safe_path\n")
         return 0
     }
 
-    std.sys.Stdio.eprintln("pomodoro-xfce: unknown config subcommand '$sub'")
+    std.sys.Stdio.eprintln("pomodoro-xfce: unknown config subcommand '${sanitize_terminal_text(sub)}'")
     2
 }
 

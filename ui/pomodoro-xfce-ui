@@ -71,19 +71,21 @@ def compute_progress_fraction(remaining_secs: Any, duration_secs: Any) -> float:
 
 
 def is_safe_executable(path: str) -> bool:
-    """Checks that `path` is an absolute, regular, executable file not writable by others."""
+    """Checks that `path` is an absolute, regular, executable file in a non-world-writable dir."""
     if not path or not os.path.isabs(path):
         return False
     try:
-        st = os.stat(path)
+        real_path = os.path.realpath(path)
+        st = os.stat(real_path)
+        parent_st = os.stat(os.path.dirname(real_path))
     except OSError:
         return False
     if not stat.S_ISREG(st.st_mode):
         return False
-    if not os.access(path, os.X_OK):
+    if not os.access(real_path, os.X_OK):
         return False
-    # Refuse world-writable binaries.
-    if (st.st_mode & stat.S_IWOTH) != 0:
+    # Refuse world-writable binaries or binaries residing in world-writable dirs (e.g. /tmp).
+    if (st.st_mode & stat.S_IWOTH) != 0 or (parent_st.st_mode & stat.S_IWOTH) != 0:
         return False
     # Allow binaries owned by current user or root (0).
     if hasattr(os, "geteuid") and st.st_uid not in (os.geteuid(), 0):
@@ -170,6 +172,7 @@ class PomodoroBackend:
         return subprocess.run(
             [self.bin_path, *args],
             shell=False,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=SUBPROCESS_TIMEOUT_SECS,
@@ -391,11 +394,12 @@ def launch_gui() -> int:
             return sw
 
         def _set_feedback(self, text: str) -> None:
-            self.feedback_label.set_text(text)
+            clean = "".join(ch for ch in text if ord(ch) >= 0x20 and ord(ch) != 0x7F)[:80]
+            self.feedback_label.set_text(clean)
             if self.feedback_source_id is not None:
                 GLib.source_remove(self.feedback_source_id)
                 self.feedback_source_id = None
-            if text:
+            if clean:
                 self.feedback_source_id = GLib.timeout_add_seconds(3, self._clear_feedback)
 
         def _clear_feedback(self) -> bool:
@@ -424,19 +428,18 @@ def launch_gui() -> int:
         def _refresh(self, force_settings_sync: bool = False) -> None:
             try:
                 snap = self.backend.fetch_status()
+                phase_icon = str(snap.get("phase_icon", "🍅"))
+                phase_label = str(snap.get("phase_label", "Focus"))
+                status = str(snap.get("status", "Idle"))
+                status_label = str(snap.get("status_label", "Ready"))
+                formatted = str(snap.get("formatted_time", "25:00"))
+                completed = int(snap.get("completed_today", 0))
+                step = int(snap.get("cycle_step", 0))
+                interval = int(snap.get("long_break_interval", 4))
             except Exception as exc:
                 self.status_badge.set_text("Error")
-                self._set_feedback(str(exc)[:60])
+                self._set_feedback(str(exc))
                 return
-
-            phase_icon = str(snap.get("phase_icon", "🍅"))
-            phase_label = str(snap.get("phase_label", "Focus"))
-            status = str(snap.get("status", "Idle"))
-            status_label = str(snap.get("status_label", "Ready"))
-            formatted = str(snap.get("formatted_time", "25:00"))
-            completed = int(snap.get("completed_today", 0))
-            step = int(snap.get("cycle_step", 0))
-            interval = int(snap.get("long_break_interval", 4))
 
             self.phase_label.set_text(f"{phase_icon} {phase_label}")
             self.status_badge.set_text(status_label)

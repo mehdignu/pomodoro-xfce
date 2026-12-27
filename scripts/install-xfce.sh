@@ -64,6 +64,17 @@ cp -- "$REPO_ROOT/ui/pomodoro-xfce-ui" "$STAGE_UI"
 chmod 0755 "$STAGE_UI"
 mv -f -- "$STAGE_UI" "$UI_BIN_PATH"
 
+# Escape desktop Exec path per Freedesktop Desktop Entry Specification.
+if [[ "$UI_BIN_PATH" =~ [[:cntrl:]] ]]; then
+    echo "error: INSTALL_DIR contains unsafe control characters" >&2
+    exit 1
+fi
+DESKTOP_EXEC="${UI_BIN_PATH//\\/\\\\}"
+DESKTOP_EXEC="${DESKTOP_EXEC//\"/\\\"}"
+DESKTOP_EXEC="${DESKTOP_EXEC//\`/\\\`}"
+DESKTOP_EXEC="${DESKTOP_EXEC//\$/\\\$}"
+DESKTOP_EXEC="${DESKTOP_EXEC//%/%%}"
+
 cat > "$STAGE_DESKTOP" <<EOF
 [Desktop Entry]
 Type=Application
@@ -71,7 +82,7 @@ Version=1.0
 Name=Pomodoro Timer
 GenericName=Pomodoro Focus Timer
 Comment=Control and configure the XFCE Pomodoro panel timer
-Exec=$UI_BIN_PATH
+Exec="$DESKTOP_EXEC"
 Icon=appointment-soon
 Terminal=false
 Categories=Utility;GTK;

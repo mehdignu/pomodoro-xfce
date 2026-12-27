@@ -115,6 +115,16 @@ class TestUiHelpers(unittest.TestCase):
                 if old_override is not None:
                     os.environ["POMODORO_XFCE_BIN"] = old_override
 
+            # Binary inside a world-writable parent directory must be rejected.
+            ww_dir = os.path.join(tmp, "world_writable")
+            os.mkdir(ww_dir)
+            os.chmod(ww_dir, 0o777)
+            ww_bin = os.path.join(ww_dir, "pomodoro-xfce")
+            with open(ww_bin, "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\n")
+            os.chmod(ww_bin, 0o755)
+            self.assertFalse(ui.is_safe_executable(ww_bin))
+
 
 if __name__ == "__main__":
     unittest.main()
