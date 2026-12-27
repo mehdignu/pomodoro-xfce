@@ -1,0 +1,129 @@
+namespace pomodoro
+
+/// Side-effect boundary for desktop notifications, sound chimes, and instant XFCE panel refreshes.
+/// Replace with a recording layer in tests to verify alerts deterministically without OS side effects.
+pub service Alerts default Alerts.Live {
+    fn notify(title: str, body: str, icon: str)
+    fn play_sound(path: str)
+    fn refresh_panel(genmon_id: str)
+}
+
+/// Runs a short best-effort external desktop command, returning `false` if the helper could not run.
+priv fn run_best_effort(program: str, move args: Vec<str>, timeout_ns: u64) -> bool needs { std.sys.Process } {
+    let base = std.sys.command(program)
+    let cmd = std.sys.Command {
+        args
+        stdout: .Null
+        stderr: .Null
+        timeout_ns
+        ..base
+    }
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        out.status == std.sys.Exit.Code { code: 0 }
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Validates that a GenMon plugin ID contains only safe identifier characters (`[A-Za-z0-9_-]`, max 64 bytes).
+pub fn is_safe_genmon_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64 {
+        return false
+    }
+    let raw = std.bytes.of_str(id)
+    for b in raw {
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '_'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Production desktop layer backed by `notify-send`, `paplay`/`aplay`, and `xfce4-panel`.
+pub layer Alerts.Live: Alerts needs { std.sys.Process } {
+    fn notify(title: str, body: str, icon: str) {
+        let args: Vec<str> = [
+            "-a", "Pomodoro",
+            "-u", "normal",
+            "-i", icon.clone(),
+            "--",
+            title.clone(),
+            body.clone(),
+        ]
+        let _ = run_best_effort("notify-send", move args, 2000000000)
+    }
+
+    fn play_sound(path: str) {
+        if path.is_empty() {
+            return
+        }
+        // Background playback so GenMon 1-second polling never blocks waiting for audio output.
+        let script = "if command -v paplay >/dev/null 2>&1; then paplay -- \"$1\" </dev/null >/dev/null 2>&1 & elif command -v aplay >/dev/null 2>&1; then aplay -q -- \"$1\" </dev/null >/dev/null 2>&1 & fi"
+        let args: Vec<str> = ["-c", script, "_", path.clone()]
+        let _ = run_best_effort("sh", move args, 1000000000)
+    }
+
+    fn refresh_panel(genmon_id: str) {
+        if !is_safe_genmon_id(genmon_id) {
+            return
+        }
+        let args: Vec<str> = ["--plugin-event=$genmon_id:refresh:bool:true"]
+        let _ = run_best_effort("xfce4-panel", move args, 1000000000)
+    }
+}
+
+/// Dispatches desktop notification and optional sound chime for a completed Pomodoro interval.
+pub fn dispatch_completion(event: CompletionEvent, cfg: Config) needs { Alerts } {
+    match event {
+        .None => ()
+        .WorkDone { completed_today, next_phase } => {
+            if cfg.notifications {
+                let next_mins = phase_duration_secs(cfg, next_phase) / 60
+                let action_hint = if cfg.auto_start_breaks {
+                    "${next_phase.label()} (${next_mins}m) started automatically."
+                } else {
+                    "Click the panel widget to start your ${next_phase.label()} (${next_mins}m)."
+                }
+                let body = "Completed $completed_today today. $action_hint"
+                Alerts.notify("Focus session complete!", body, "appointment-soon")
+            }
+            if cfg.sound_enabled {
+                Alerts.play_sound(cfg.work_done_sound)
+            }
+        }
+        .ShortBreakDone => {
+            if cfg.notifications {
+                let work_mins = cfg.sanitized().work_minutes
+                let body = if cfg.auto_start_work {
+                    "Focus session (${work_mins}m) started automatically."
+                } else {
+                    "Click the panel widget to start your next ${work_mins}m focus session."
+                }
+                Alerts.notify("Short break finished", body, "appointment-soon")
+            }
+            if cfg.sound_enabled {
+                Alerts.play_sound(cfg.break_done_sound)
+            }
+        }
+        .LongBreakDone => {
+            if cfg.notifications {
+                let work_mins = cfg.sanitized().work_minutes
+                let body = if cfg.auto_start_work {
+                    "Fresh cycle started (${work_mins}m focus)."
+                } else {
+                    "Recharged! Click the panel widget to start a new ${work_mins}m focus cycle."
+                }
+                Alerts.notify("Long break finished", body, "appointment-soon")
+            }
+            if cfg.sound_enabled {
+                Alerts.play_sound(cfg.break_done_sound)
+            }
+        }
+    }
+}

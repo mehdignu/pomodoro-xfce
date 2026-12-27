@@ -1,0 +1,117 @@
+namespace pomodoro
+
+/// Escapes special XML/Pango characters so dynamic strings never break GenMon markup.
+pub fn escape_markup(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let raw = std.bytes.of_str(text)
+    for b in raw {
+        if b == '&' {
+            out.push_str("&amp;")
+        } else if b == '<' {
+            out.push_str("&lt;")
+        } else if b == '>' {
+            out.push_str("&gt;")
+        } else if b == '\'' {
+            out.push_str("&apos;")
+        } else if b == '"' {
+            out.push_str("&quot;")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Single-quotes a command path safely for GLib/shell command-line parsing in `<txtclick>`.
+pub fn shell_quote(arg: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(arg.len() + 2)
+    out.push_byte('\'')
+    let raw = std.bytes.of_str(arg)
+    for b in raw {
+        if b == '\'' {
+            out.push_str("'\\''")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('\'')
+    out.to_str() ?? "''"
+}
+
+/// Selects the Pango foreground color for the current phase and timer status.
+priv fn active_color(state: State, cfg: Config) -> str {
+    match state.status {
+        .Idle => cfg.color_idle.clone()
+        .Paused => cfg.color_paused.clone()
+        .Running => match state.phase {
+            .Work => cfg.color_work.clone()
+            .ShortBreak => cfg.color_short_break.clone()
+            .LongBreak => cfg.color_long_break.clone()
+        }
+    }
+}
+
+/// Renders the XFCE `xfce4-genmon-plugin` pseudo-XML output (`<txt>`, `<txtclick>`, `<tool>`).
+pub fn render_genmon(state: State, cfg: Config, now_epoch_s: i64, self_bin: str) -> str {
+    let safe = cfg.sanitized()
+    let rem = effective_remaining(state, now_epoch_s)
+    let mmss = format_mmss(rem)
+    let color = escape_markup(active_color(state, safe))
+    let icon = match state.status {
+        .Paused => "⏸"
+        .Idle | .Running => state.phase.icon()
+    }
+    let weight = match state.status {
+        .Idle => "normal"
+        .Running | .Paused => "bold"
+    }
+
+    let txt: str = "<span foreground='$color' weight='$weight'>$icon $mmss</span>"
+    if safe.show_daily_count && state.completed_today > 0 {
+        let count_str = std.text.show(state.completed_today)
+        txt.push("<span foreground='#95A5A6' size='small'> · $count_str</span>")
+    }
+
+    let click_cmd = escape_markup("${shell_quote(self_bin)} toggle")
+
+    let phase_lbl = escape_markup(state.phase.label())
+    let status_lbl = escape_markup(state.status.label())
+    let today_count = std.text.show(state.completed_today)
+    let step = std.text.show(cycle_step(state, safe))
+    let interval = std.text.show(safe.long_break_interval)
+    let click_hint = match state.status {
+        .Idle => "Click to start"
+        .Running => "Click to pause"
+        .Paused => "Click to resume"
+    }
+
+    let tool: str = "<b>Pomodoro Timer</b> — $phase_lbl ($status_lbl)\n"
+    tool.push("Remaining: <b>$mmss</b>\n")
+    tool.push("Today: <b>$today_count</b> completed · Cycle: $step/$interval\n")
+    tool.push("<i>$click_hint · CLI: pomodoro-xfce help</i>")
+
+    "<txt>$txt</txt>\n<txtclick>$click_cmd</txtclick>\n<tool>$tool</tool>\n"
+}
+
+/// Renders a human-readable terminal summary for `pomodoro-xfce status`.
+pub fn render_status(
+    state: State,
+    cfg: Config,
+    now_epoch_s: i64,
+    cfg_path: str,
+    st_path: str,
+) -> str {
+    let safe = cfg.sanitized()
+    let rem = effective_remaining(state, now_epoch_s)
+    let mmss = format_mmss(rem)
+    let step = cycle_step(state, safe)
+    let out: str = ""
+    out.push("${state.phase.icon()} Pomodoro Timer\n")
+    out.push("  Phase:     ${state.phase.label()} (${state.status.label()})\n")
+    out.push("  Remaining: $mmss\n")
+    out.push("  Today:     ${state.completed_today} completed (cycle $step/${safe.long_break_interval})\n")
+    out.push("  Durations: ${safe.work_minutes}m work / ${safe.short_break_minutes}m short / ${safe.long_break_minutes}m long\n")
+    out.push("  Config:    $cfg_path\n")
+    out.push("  State:     $st_path\n")
+    out
+}

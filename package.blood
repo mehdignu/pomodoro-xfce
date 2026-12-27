@@ -1,0 +1,7 @@
+Package {
+    name: "pomodoro"
+    version: "0.1.0"
+    entry: "pomodoro.main"
+    toolchain: "0.0.25"
+    caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+}

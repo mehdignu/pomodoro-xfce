@@ -1,0 +1,107 @@
+namespace pomodoro
+
+/// Resolves the path to `config.json` following XDG Base Directory conventions.
+pub fn config_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("POMODORO_XFCE_CONFIG") is .Some(p) {
+        return p
+    }
+    if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(xdg) {
+        return std.path.join(std.path.join(xdg, "pomodoro-xfce"), "config.json")
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        let base = std.path.join(std.path.join(home, ".config"), "pomodoro-xfce")
+        return std.path.join(base, "config.json")
+    }
+    "pomodoro-config.json"
+}
+
+/// Resolves the path to `state.json` following XDG Base Directory conventions.
+pub fn state_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("POMODORO_XFCE_STATE") is .Some(p) {
+        return p
+    }
+    if std.sys.Env.var_non_empty("XDG_STATE_HOME") is .Some(xdg) {
+        return std.path.join(std.path.join(xdg, "pomodoro-xfce"), "state.json")
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        let base = std.path.join(std.path.join(std.path.join(home, ".local"), "state"), "pomodoro-xfce")
+        return std.path.join(base, "state.json")
+    }
+    "pomodoro-state.json"
+}
+
+/// Ensures the parent directory of `file_path` exists.
+priv fn ensure_parent_dir(file_path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(file_path)?)
+    } catch {
+        std.NotFound {} => .None
+    }
+    if parent_opt is .Some(dir) {
+        if !dir.is_empty() && dir != "." {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+    }
+}
+
+/// Atomically writes UTF-8 text to `file_path`, creating parent directories as needed.
+priv fn write_text_atomic(file_path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    ensure_parent_dir(file_path)?
+    let bytes = std.bytes.of_str(content)
+    std.sys.Fs.write_atomic(file_path, bytes)?
+}
+
+/// Loads `config.json` strictly, returning defaults only when the file does not exist yet.
+pub fn load_config_strict() -> Config needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let path = config_path()
+    if !std.sys.Fs.exists(path)? {
+        return Config.defaults()
+    }
+    let raw = std.sys.Fs.read_text(path)?
+    let decoded = std.json.decode<Config>(raw)?
+    decoded.sanitized()
+}
+
+/// Loads `config.json`, falling back cleanly to defaults if missing or malformed so panel
+/// rendering never crashes on a hand-edited typo.
+pub fn load_config_or_default() -> Config needs { std.sys.Env, std.sys.Fs } {
+    try {
+        load_config_strict()?
+    } catch {
+        std.sys.IoError { .. } => Config.defaults()
+        std.Malformed { .. } => Config.defaults()
+        std.json.Bad { .. } => Config.defaults()
+    }
+}
+
+/// Saves `cfg` as pretty-printed JSON atomically.
+pub fn save_config(cfg: Config) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let path = config_path()
+    let body = std.json.encode_pretty(cfg.sanitized())
+    body.push("\n")
+    write_text_atomic(path, body)?
+}
+
+/// Loads `state.json`, returning a clean initial state if absent or unreadable.
+pub fn load_state(cfg: Config, today: str) -> State needs { std.sys.Env, std.sys.Fs } {
+    let path = state_path()
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return State.initial(cfg, today)
+    }
+    try {
+        let raw = std.sys.Fs.read_text(path)?
+        std.json.decode<State>(raw)?
+    } catch {
+        std.sys.IoError { .. } => State.initial(cfg, today)
+        std.Malformed { .. } => State.initial(cfg, today)
+        std.json.Bad { .. } => State.initial(cfg, today)
+    }
+}
+
+/// Saves `state` atomically so concurrent GenMon polling never observes a torn JSON file.
+pub fn save_state(state: State) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let path = state_path()
+    let body = std.json.encode_pretty(state)
+    body.push("\n")
+    write_text_atomic(path, body)?
+}

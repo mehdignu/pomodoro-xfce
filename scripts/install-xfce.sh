@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+INSTALL_DIR="${INSTALL_DIR:-$HOME/.local/bin}"
+BIN_PATH="$INSTALL_DIR/pomodoro-xfce"
+
+# Locate Blood compiler
+if command -v blood >/dev/null 2>&1; then
+    BLOOD_BIN="$(command -v blood)"
+elif [ -x "$HOME/.blood/bin/blood" ]; then
+    BLOOD_BIN="$HOME/.blood/bin/blood"
+else
+    echo "error: Blood compiler not found." >&2
+    echo "Install it with:" >&2
+    echo "  curl -fsSL https://blood-lang.org/install.sh | sh" >&2
+    echo "  export PATH=\"\$HOME/.blood/bin:\$PATH\"" >&2
+    exit 1
+fi
+
+# Verify Clang 16+ (required by Blood for native Linux builds)
+if ! command -v clang >/dev/null 2>&1 && [ -z "${BLOOD_CC:-}" ]; then
+    echo "error: clang not found. Blood requires Clang 16+ to link native binaries." >&2
+    echo "On Debian/Ubuntu, install it with:" >&2
+    echo "  sudo apt install clang lld" >&2
+    exit 1
+fi
+
+mkdir -p "$INSTALL_DIR"
+
+echo "==> Checking, linting, and testing pomodoro-xfce..."
+(
+    cd "$REPO_ROOT"
+    "$BLOOD_BIN" check
+    "$BLOOD_BIN" lint
+    "$BLOOD_BIN" test
+    echo "==> Building release binary -> $BIN_PATH"
+    "$BLOOD_BIN" build --release -o "$BIN_PATH"
+)
+
+chmod +x "$BIN_PATH"
+"$BIN_PATH" config init
+
+# Auto-detect an existing XFCE GenMon plugin pointing at pomodoro-xfce for instant refresh.
+PANEL_DIR="$HOME/.config/xfce4/panel"
+DETECTED_GENMON=""
+if [ -d "$PANEL_DIR" ]; then
+    for rc in "$PANEL_DIR"/genmon-*.rc; do
+        [ -f "$rc" ] || continue
+        if grep -q "pomodoro-xfce" "$rc" 2>/dev/null; then
+            DETECTED_GENMON="$(basename "$rc" .rc)"
+            break
+        fi
+    done
+fi
+
+if [ -n "$DETECTED_GENMON" ]; then
+    "$BIN_PATH" config set genmon-id "$DETECTED_GENMON" >/dev/null
+    echo "==> Configured instant panel refresh for $DETECTED_GENMON"
+fi
+
+echo ""
+echo "Installed: $BIN_PATH"
+"$BIN_PATH" version
+
+if [ -z "$DETECTED_GENMON" ]; then
+    cat <<EOF
+
+Next steps to add the widget to your XFCE panel:
+  1. Right-click your XFCE panel -> Panel -> Add New Items...
+  2. Add "Generic Monitor" (package: xfce4-genmon-plugin).
+  3. Right-click the new Generic Monitor -> Properties:
+       Command:    $BIN_PATH render
+       Label:      (unchecked)
+       Period (s): 1.00
+  4. (Optional) Re-run this script once added to auto-enable 0ms instant click refresh!
+EOF
+fi

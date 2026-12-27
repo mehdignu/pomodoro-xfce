@@ -1,0 +1,31 @@
+namespace pomodoro
+
+/// Current wall-clock reading in whole Unix seconds and local ISO date (`YYYY-MM-DD`).
+@derive(Eq)
+pub struct NowReading {
+    pub epoch_s: i64
+    pub today_date: str
+}
+
+/// Converts a nanosecond UTC timestamp into floor Unix seconds.
+pub fn timestamp_epoch_s(ts: std.time.Timestamp) -> i64 {
+    let q = ts.ns / 1000000000i64
+    let r = ts.ns % 1000000000i64
+    if r < 0i64 { q - 1i64 } else { q }
+}
+
+/// Reads the wall-clock Unix seconds and local civil date (`YYYY-MM-DD`) via `std.sys.Clock`.
+/// Falls back to UTC if the host timezone offset cannot be queried.
+pub fn read_now() -> NowReading needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    let offset = try {
+        std.sys.Clock.zone_offset(ts)?
+    } catch {
+        std.sys.IoError { .. } => 0i64
+    }
+    let dt = std.time.at_offset(ts, offset)
+    NowReading {
+        epoch_s: timestamp_epoch_s(ts)
+        today_date: std.time.format_date(dt.date)
+    }
+}

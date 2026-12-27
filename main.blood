@@ -1,0 +1,359 @@
+namespace pomodoro
+
+pub const VERSION: str = "0.1.0"
+
+/// Resolves the binary path used in GenMon `<txtclick>` commands.
+/// Uses `--bin` override when supplied, else `std.sys.Process.self_path()`, falling back to `pomodoro-xfce`.
+priv fn resolve_self_bin(override_bin: Option<str>) -> str needs { std.sys.Process } {
+    if override_bin is .Some(p) {
+        if !p.is_empty() {
+            return p.clone()
+        }
+    }
+    try {
+        std.sys.Process.self_path()?
+    } catch {
+        std.sys.IoError { .. } => "pomodoro-xfce"
+    }
+}
+
+priv fn write_stdout(text: str) -> bool needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str(text)
+    try {
+        std.sys.Stdio.write_out_or_broken_pipe(bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("pomodoro-xfce: stdout write failed ($kind)")
+            false
+        }
+    }
+}
+
+priv fn parse_bool_flag(raw: str) -> Option<bool> {
+    if raw == "true" || raw == "1" || raw == "on" || raw == "yes" {
+        .Some(true)
+    } else if raw == "false" || raw == "0" || raw == "off" || raw == "no" {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+/// Applies a single `config set <key> <value>` mutation, returning an updated config or error message.
+pub fn apply_config_set(cfg: Config, key: str, value: str) -> Result<Config, str> {
+    if key == "work" || key == "work_minutes" {
+        let parsed: Option<u64> = try { .Some(std.num.parse_u64(value)?) } catch {
+            std.Malformed { .. } => .None
+            std.Overflow {} => .None
+        }
+        let .Some(n) = parsed else { return .Err("expected positive integer minutes for '$key'") }
+        if n == 0 || n > 1440 { return .Err("minutes must be between 1 and 1440") }
+        return .Ok(Config { work_minutes: n, ..cfg.sanitized() })
+    }
+    if key == "short-break" || key == "short_break_minutes" {
+        let parsed: Option<u64> = try { .Some(std.num.parse_u64(value)?) } catch {
+            std.Malformed { .. } => .None
+            std.Overflow {} => .None
+        }
+        let .Some(n) = parsed else { return .Err("expected positive integer minutes for '$key'") }
+        if n == 0 || n > 1440 { return .Err("minutes must be between 1 and 1440") }
+        return .Ok(Config { short_break_minutes: n, ..cfg.sanitized() })
+    }
+    if key == "long-break" || key == "long_break_minutes" {
+        let parsed: Option<u64> = try { .Some(std.num.parse_u64(value)?) } catch {
+            std.Malformed { .. } => .None
+            std.Overflow {} => .None
+        }
+        let .Some(n) = parsed else { return .Err("expected positive integer minutes for '$key'") }
+        if n == 0 || n > 1440 { return .Err("minutes must be between 1 and 1440") }
+        return .Ok(Config { long_break_minutes: n, ..cfg.sanitized() })
+    }
+    if key == "interval" || key == "long_break_interval" {
+        let parsed: Option<u64> = try { .Some(std.num.parse_u64(value)?) } catch {
+            std.Malformed { .. } => .None
+            std.Overflow {} => .None
+        }
+        let .Some(n) = parsed else { return .Err("expected positive integer for '$key'") }
+        if n == 0 || n > 100 { return .Err("interval must be between 1 and 100") }
+        return .Ok(Config { long_break_interval: n, ..cfg.sanitized() })
+    }
+    if key == "notifications" {
+        let .Some(b) = parse_bool_flag(value) else { return .Err("expected true/false for '$key'") }
+        return .Ok(Config { notifications: b, ..cfg.sanitized() })
+    }
+    if key == "sound" || key == "sound_enabled" {
+        let .Some(b) = parse_bool_flag(value) else { return .Err("expected true/false for '$key'") }
+        return .Ok(Config { sound_enabled: b, ..cfg.sanitized() })
+    }
+    if key == "auto-start-breaks" || key == "auto_start_breaks" {
+        let .Some(b) = parse_bool_flag(value) else { return .Err("expected true/false for '$key'") }
+        return .Ok(Config { auto_start_breaks: b, ..cfg.sanitized() })
+    }
+    if key == "auto-start-work" || key == "auto_start_work" {
+        let .Some(b) = parse_bool_flag(value) else { return .Err("expected true/false for '$key'") }
+        return .Ok(Config { auto_start_work: b, ..cfg.sanitized() })
+    }
+    if key == "show-count" || key == "show_daily_count" {
+        let .Some(b) = parse_bool_flag(value) else { return .Err("expected true/false for '$key'") }
+        return .Ok(Config { show_daily_count: b, ..cfg.sanitized() })
+    }
+    if key == "genmon-id" || key == "genmon_id" {
+        if !value.is_empty() && !is_safe_genmon_id(value) {
+            return .Err("genmon-id must use only letters, digits, '-' or '_' (e.g. genmon-21)")
+        }
+        return .Ok(Config { genmon_id: value.clone(), ..cfg.sanitized() })
+    }
+    if key == "work-sound" || key == "work_done_sound" {
+        return .Ok(Config { work_done_sound: value.clone(), ..cfg.sanitized() })
+    }
+    if key == "break-sound" || key == "break_done_sound" {
+        return .Ok(Config { break_done_sound: value.clone(), ..cfg.sanitized() })
+    }
+    .Err("unknown config key '$key'")
+}
+
+priv fn help_text() -> str {
+    let s: str = ""
+    s.push("pomodoro-xfce $VERSION — XFCE Generic Monitor Pomodoro timer written in Blood\n\n")
+    s.push("Usage:\n")
+    s.push("  pomodoro-xfce [render] [--bin PATH]   Output XFCE GenMon XML (default command)\n")
+    s.push("  pomodoro-xfce toggle                  Start/resume if stopped, pause if running\n")
+    s.push("  pomodoro-xfce start                   Start or resume the current interval\n")
+    s.push("  pomodoro-xfce pause                   Pause a running interval\n")
+    s.push("  pomodoro-xfce reset [--all]           Reset current phase (--all resets cycle)\n")
+    s.push("  pomodoro-xfce skip                    Skip to next phase (work <-> break)\n")
+    s.push("  pomodoro-xfce status                  Print human-readable timer status\n")
+    s.push("  pomodoro-xfce config                  Print effective JSON configuration\n")
+    s.push("  pomodoro-xfce config init             Write default config.json if absent\n")
+    s.push("  pomodoro-xfce config path             Print config.json path\n")
+    s.push("  pomodoro-xfce config set KEY VALUE    Update a config field and save\n")
+    s.push("  pomodoro-xfce version                 Print version\n")
+    s.push("  pomodoro-xfce help                    Show this help\n\n")
+    s.push("Config keys for `config set`:\n")
+    s.push("  work, short-break, long-break, interval, notifications, sound,\n")
+    s.push("  auto-start-breaks, auto-start-work, show-count, genmon-id,\n")
+    s.push("  work-sound, break-sound\n")
+    s
+}
+
+/// Persists state safely and reports any I/O error to stderr.
+priv fn persist_state(state: State) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        save_state(state)?
+        true
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("pomodoro-xfce: failed to save state to $path ($kind)")
+            false
+        }
+    }
+}
+
+/// Dispatches CLI arguments using injected Blood system services.
+pub fn run_cli(args: Vec<str>) -> u8 needs {
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+    Alerts,
+} {
+    let cmd = if args.len() == 0 { "render" } else { args[0].clone() }
+
+    if cmd == "help" || cmd == "-h" || cmd == "--help" {
+        write_stdout(help_text())
+        return 0
+    }
+
+    if cmd == "version" || cmd == "-v" || cmd == "--version" {
+        write_stdout("pomodoro-xfce $VERSION\n")
+        return 0
+    }
+
+    if cmd == "config" {
+        return run_config_cmd(args)
+    }
+
+    let now = read_now()
+    let cfg = load_config_or_default()
+    let loaded = load_state(cfg, now.today_date)
+
+    if cmd == "render" {
+        let override_bin: Option<str> = if args.len() >= 3 && args[1] == "--bin" {
+            .Some(args[2].clone())
+        } else {
+            .None
+        }
+        let ticked = tick(loaded, cfg, now.epoch_s, now.today_date)
+        if ticked.changed {
+            let _ = persist_state(ticked.state)
+        }
+        dispatch_completion(ticked.event, cfg)
+        let self_bin = resolve_self_bin(override_bin)
+        let xml = render_genmon(ticked.state, cfg, now.epoch_s, self_bin)
+        write_stdout(xml)
+        return 0
+    }
+
+    if cmd == "status" {
+        let ticked = tick(loaded, cfg, now.epoch_s, now.today_date)
+        if ticked.changed {
+            let _ = persist_state(ticked.state)
+        }
+        dispatch_completion(ticked.event, cfg)
+        let out = render_status(ticked.state, cfg, now.epoch_s, config_path(), state_path())
+        write_stdout(out)
+        return 0
+    }
+
+    if cmd == "toggle" {
+        let ticked = tick(loaded, cfg, now.epoch_s, now.today_date)
+        dispatch_completion(ticked.event, cfg)
+        let next = toggle(ticked.state, cfg, now.epoch_s, now.today_date)
+        if !persist_state(next) { return 1 }
+        Alerts.refresh_panel(cfg.genmon_id)
+        return 0
+    }
+
+    if cmd == "start" {
+        let ticked = tick(loaded, cfg, now.epoch_s, now.today_date)
+        dispatch_completion(ticked.event, cfg)
+        let next = start(ticked.state, cfg, now.epoch_s, now.today_date)
+        if !persist_state(next) { return 1 }
+        Alerts.refresh_panel(cfg.genmon_id)
+        return 0
+    }
+
+    if cmd == "pause" {
+        let ticked = tick(loaded, cfg, now.epoch_s, now.today_date)
+        dispatch_completion(ticked.event, cfg)
+        let next = pause(ticked.state, cfg, now.epoch_s, now.today_date)
+        if !persist_state(next) { return 1 }
+        Alerts.refresh_panel(cfg.genmon_id)
+        return 0
+    }
+
+    if cmd == "reset" {
+        let reset_all = args.len() >= 2 && (args[1] == "--all" || args[1] == "-a")
+        let next = reset(loaded, cfg, now.today_date, reset_all)
+        if !persist_state(next) { return 1 }
+        Alerts.refresh_panel(cfg.genmon_id)
+        return 0
+    }
+
+    if cmd == "skip" {
+        let next = skip(loaded, cfg, now.today_date)
+        if !persist_state(next) { return 1 }
+        Alerts.refresh_panel(cfg.genmon_id)
+        return 0
+    }
+
+    std.sys.Stdio.eprintln("pomodoro-xfce: unknown command '$cmd' (run `pomodoro-xfce help`)")
+    2
+}
+
+priv fn run_config_cmd(args: Vec<str>) -> u8 needs {
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    Alerts,
+} {
+    let path = config_path()
+    if args.len() == 1 {
+        let cfg = try {
+            load_config_strict()?
+        } catch {
+            std.sys.IoError { path: p, kind } => {
+                std.sys.Stdio.eprintln("pomodoro-xfce: cannot read $p ($kind)")
+                return 1
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("pomodoro-xfce: $path is not valid UTF-8")
+                return 1
+            }
+            std.json.Bad { .. } => {
+                std.sys.Stdio.eprintln("pomodoro-xfce: invalid JSON in $path")
+                return 1
+            }
+        }
+        let body = std.json.encode_pretty(cfg)
+        body.push("\n")
+        write_stdout(body)
+        return 0
+    }
+
+    let sub = args[1].clone()
+    if sub == "path" {
+        write_stdout("$path\n")
+        return 0
+    }
+
+    if sub == "init" {
+        if std.sys.Fs.exists(path) ?? false {
+            write_stdout("Config already exists at $path\n")
+            return 0
+        }
+        let cfg = Config.defaults()
+        try {
+            save_config(cfg)?
+        } catch {
+            std.sys.IoError { path: p, kind } => {
+                std.sys.Stdio.eprintln("pomodoro-xfce: failed to write $p ($kind)")
+                return 1
+            }
+        }
+        write_stdout("Wrote default config to $path\n")
+        return 0
+    }
+
+    if sub == "set" {
+        if args.len() < 4 {
+            std.sys.Stdio.eprintln("usage: pomodoro-xfce config set <key> <value>")
+            return 2
+        }
+        let current = load_config_or_default()
+        let updated = match apply_config_set(current, args[2], args[3]) {
+            .Ok(c) => c
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("pomodoro-xfce: $msg")
+                return 2
+            }
+        }
+        try {
+            save_config(updated)?
+        } catch {
+            std.sys.IoError { path: p, kind } => {
+                std.sys.Stdio.eprintln("pomodoro-xfce: failed to save $p ($kind)")
+                return 1
+            }
+        }
+        // Keep Idle state's remaining time aligned with any updated duration right away.
+        let now = read_now()
+        let loaded = load_state(updated, now.today_date)
+        let synced = tick(loaded, updated, now.epoch_s, now.today_date)
+        if synced.changed {
+            let _ = persist_state(synced.state)
+        }
+        Alerts.refresh_panel(updated.genmon_id)
+        write_stdout("Updated ${args[2]} = ${args[3]} in $path\n")
+        return 0
+    }
+
+    std.sys.Stdio.eprintln("pomodoro-xfce: unknown config subcommand '$sub'")
+    2
+}
+
+/// Entrypoint wired to live host layers under our declared package capability boundary.
+pub fn main() -> u8 {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.SystemStdio,
+        Alerts.Live,
+    } {
+        run_cli(std.os.args())
+    }
+}

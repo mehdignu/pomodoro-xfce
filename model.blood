@@ -1,0 +1,437 @@
+namespace pomodoro
+
+/// Active Pomodoro interval kind.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Phase {
+    Work
+    ShortBreak
+    LongBreak
+}
+
+/// Lifecycle state of the current timer interval.
+@derive(Copy, Eq, Show, std.Json)
+pub enum TimerStatus {
+    Idle
+    Running
+    Paused
+}
+
+/// Event emitted when a running interval reaches zero.
+@derive(Copy, Eq, Show)
+pub enum CompletionEvent {
+    None
+    WorkDone { completed_today: u64, next_phase: Phase }
+    ShortBreakDone
+    LongBreakDone
+}
+
+/// User-editable configuration stored in `config.json`.
+/// Any omitted JSON field falls back to its declared default.
+@derive(Eq, std.Json)
+pub struct Config {
+    pub work_minutes: u64 = 25
+    pub short_break_minutes: u64 = 5
+    pub long_break_minutes: u64 = 15
+    pub long_break_interval: u64 = 4
+    pub auto_start_breaks: bool = false
+    pub auto_start_work: bool = false
+    pub notifications: bool = true
+    pub sound_enabled: bool = true
+    pub work_done_sound: str = "/usr/share/sounds/freedesktop/stereo/complete.oga"
+    pub break_done_sound: str = "/usr/share/sounds/freedesktop/stereo/bell.oga"
+    pub genmon_id: str = ""
+    pub show_daily_count: bool = true
+    pub color_work: str = "#FF6B6B"
+    pub color_short_break: str = "#4ECDC4"
+    pub color_long_break: str = "#74B9FF"
+    pub color_paused: str = "#FDCB6E"
+    pub color_idle: str = "#B2BEC3"
+}
+
+/// Persisted Pomodoro timer state stored in `state.json`.
+@derive(Eq, std.Json)
+pub struct State {
+    pub phase: Phase = .Work
+    pub status: TimerStatus = .Idle
+    pub remaining_secs: u64 = 1500
+    pub ends_at_epoch_s: i64 = 0
+    pub completed_today: u64 = 0
+    pub cycle_count: u64 = 0
+    pub today_date: str = ""
+}
+
+/// Output of advancing the timer to a new wall-clock timestamp.
+@derive(Eq)
+pub struct TickResult {
+    pub state: State
+    pub event: CompletionEvent
+    pub changed: bool
+}
+
+/// Returns the default configuration.
+pub fn Config.defaults() -> Config {
+    Config {}
+}
+
+/// Clamps invalid zero durations/intervals to safe positive values.
+pub fn Config.sanitized(cfg: Config) -> Config {
+    let work = if cfg.work_minutes == 0 { 1 } else if cfg.work_minutes > 1440 { 1440 } else { cfg.work_minutes }
+    let short_b = if cfg.short_break_minutes == 0 { 1 } else if cfg.short_break_minutes > 1440 { 1440 } else { cfg.short_break_minutes }
+    let long_b = if cfg.long_break_minutes == 0 { 1 } else if cfg.long_break_minutes > 1440 { 1440 } else { cfg.long_break_minutes }
+    let interval = if cfg.long_break_interval == 0 { 1 } else if cfg.long_break_interval > 100 { 100 } else { cfg.long_break_interval }
+    Config {
+        work_minutes: work
+        short_break_minutes: short_b
+        long_break_minutes: long_b
+        long_break_interval: interval
+        auto_start_breaks: cfg.auto_start_breaks
+        auto_start_work: cfg.auto_start_work
+        notifications: cfg.notifications
+        sound_enabled: cfg.sound_enabled
+        work_done_sound: cfg.work_done_sound.clone()
+        break_done_sound: cfg.break_done_sound.clone()
+        genmon_id: cfg.genmon_id.clone()
+        show_daily_count: cfg.show_daily_count
+        color_work: cfg.color_work.clone()
+        color_short_break: cfg.color_short_break.clone()
+        color_long_break: cfg.color_long_break.clone()
+        color_paused: cfg.color_paused.clone()
+        color_idle: cfg.color_idle.clone()
+    }
+}
+
+/// Duration of `phase` in seconds according to `cfg`.
+pub fn phase_duration_secs(cfg: Config, phase: Phase) -> u64 {
+    let safe = cfg.sanitized()
+    let mins: u64 = match phase {
+        .Work => safe.work_minutes
+        .ShortBreak => safe.short_break_minutes
+        .LongBreak => safe.long_break_minutes
+    }
+    mins * 60
+}
+
+/// Human-readable label for `phase`.
+pub fn Phase.label(p: Phase) -> str {
+    match p {
+        .Work => "Focus"
+        .ShortBreak => "Short Break"
+        .LongBreak => "Long Break"
+    }
+}
+
+/// Short icon for `phase`.
+pub fn Phase.icon(p: Phase) -> str {
+    match p {
+        .Work => "🍅"
+        .ShortBreak => "☕"
+        .LongBreak => "🌿"
+    }
+}
+
+/// Human-readable label for `status`.
+pub fn TimerStatus.label(s: TimerStatus) -> str {
+    match s {
+        .Idle => "Ready"
+        .Running => "Running"
+        .Paused => "Paused"
+    }
+}
+
+/// Builds a fresh idle state for `today`.
+pub fn State.initial(cfg: Config, today: str) -> State {
+    State {
+        phase: .Work
+        status: .Idle
+        remaining_secs: phase_duration_secs(cfg, .Work)
+        ends_at_epoch_s: 0
+        completed_today: 0
+        cycle_count: 0
+        today_date: today.clone()
+    }
+}
+
+/// Copies a `State` with an explicit field update helper.
+priv fn clone_state(s: State) -> State {
+    State {
+        phase: s.phase
+        status: s.status
+        remaining_secs: s.remaining_secs
+        ends_at_epoch_s: s.ends_at_epoch_s
+        completed_today: s.completed_today
+        cycle_count: s.cycle_count
+        today_date: s.today_date.clone()
+    }
+}
+
+/// Rolls over daily counters if the calendar date changed, preserving an active session.
+pub fn sync_day(state: State, today: str) -> (State, bool) {
+    if state.today_date.is_empty() {
+        let next = State { today_date: today.clone(), ..clone_state(state) }
+        return (next, true)
+    }
+    if state.today_date != today {
+        let next = State {
+            completed_today: 0
+            cycle_count: 0
+            today_date: today.clone()
+            ..clone_state(state)
+        }
+        return (next, true)
+    }
+    (clone_state(state), false)
+}
+
+/// Computes remaining seconds at `now_epoch_s` without mutating persisted state.
+pub fn effective_remaining(state: State, now_epoch_s: i64) -> u64 {
+    match state.status {
+        .Running => {
+            if state.ends_at_epoch_s <= now_epoch_s {
+                0
+            } else {
+                (state.ends_at_epoch_s - now_epoch_s).to_u64()
+            }
+        }
+        .Idle | .Paused => state.remaining_secs
+    }
+}
+
+/// Advances state to `now_epoch_s` and emits a completion event if a running interval finished.
+/// Running ticks that have not completed set `changed: false` so 1-second polling avoids disk writes.
+pub fn tick(state: State, cfg: Config, now_epoch_s: i64, today: str) -> TickResult {
+    let safe = cfg.sanitized()
+    let (synced, day_changed) = sync_day(state, today)
+
+    match synced.status {
+        .Idle => {
+            let want = phase_duration_secs(safe, synced.phase)
+            if synced.remaining_secs != want {
+                let fixed = State { remaining_secs: want, ends_at_epoch_s: 0, ..synced }
+                return TickResult { state: fixed, event: .None, changed: true }
+            }
+            TickResult { state: synced, event: .None, changed: day_changed }
+        }
+        .Paused => {
+            let max_dur = phase_duration_secs(safe, synced.phase)
+            if synced.remaining_secs > max_dur {
+                let fixed = State { remaining_secs: max_dur, ..synced }
+                return TickResult { state: fixed, event: .None, changed: true }
+            }
+            TickResult { state: synced, event: .None, changed: day_changed }
+        }
+        .Running => {
+            if now_epoch_s < synced.ends_at_epoch_s {
+                return TickResult { state: synced, event: .None, changed: day_changed }
+            }
+
+            // Current interval finished!
+            match synced.phase {
+                .Work => {
+                    let completed = synced.completed_today + 1
+                    let cycle = synced.cycle_count + 1
+                    let next_phase: Phase = if (cycle % safe.long_break_interval) == 0 {
+                        .LongBreak
+                    } else {
+                        .ShortBreak
+                    }
+                    let next_dur = phase_duration_secs(safe, next_phase)
+                    let (next_status, next_ends): (TimerStatus, i64) = if safe.auto_start_breaks {
+                        (.Running, now_epoch_s + next_dur.to_i64())
+                    } else {
+                        (.Idle, 0)
+                    }
+                    let next_state = State {
+                        phase: next_phase
+                        status: next_status
+                        remaining_secs: next_dur
+                        ends_at_epoch_s: next_ends
+                        completed_today: completed
+                        cycle_count: cycle
+                        today_date: synced.today_date
+                    }
+                    TickResult {
+                        state: next_state
+                        event: .WorkDone { completed_today: completed, next_phase }
+                        changed: true
+                    }
+                }
+                .ShortBreak => {
+                    let next_dur = phase_duration_secs(safe, .Work)
+                    let (next_status, next_ends): (TimerStatus, i64) = if safe.auto_start_work {
+                        (.Running, now_epoch_s + next_dur.to_i64())
+                    } else {
+                        (.Idle, 0)
+                    }
+                    let next_state = State {
+                        phase: .Work
+                        status: next_status
+                        remaining_secs: next_dur
+                        ends_at_epoch_s: next_ends
+                        completed_today: synced.completed_today
+                        cycle_count: synced.cycle_count
+                        today_date: synced.today_date
+                    }
+                    TickResult { state: next_state, event: .ShortBreakDone, changed: true }
+                }
+                .LongBreak => {
+                    let next_dur = phase_duration_secs(safe, .Work)
+                    let (next_status, next_ends): (TimerStatus, i64) = if safe.auto_start_work {
+                        (.Running, now_epoch_s + next_dur.to_i64())
+                    } else {
+                        (.Idle, 0)
+                    }
+                    let next_state = State {
+                        phase: .Work
+                        status: next_status
+                        remaining_secs: next_dur
+                        ends_at_epoch_s: next_ends
+                        completed_today: synced.completed_today
+                        cycle_count: synced.cycle_count
+                        today_date: synced.today_date
+                    }
+                    TickResult { state: next_state, event: .LongBreakDone, changed: true }
+                }
+            }
+        }
+    }
+}
+
+/// Starts or resumes the current phase.
+pub fn start(state: State, cfg: Config, now_epoch_s: i64, today: str) -> State {
+    let safe = cfg.sanitized()
+    let ticked = tick(state, safe, now_epoch_s, today).state
+    match ticked.status {
+        .Running => ticked
+        .Idle => {
+            let dur = phase_duration_secs(safe, ticked.phase)
+            State {
+                status: .Running
+                remaining_secs: dur
+                ends_at_epoch_s: now_epoch_s + dur.to_i64()
+                ..ticked
+            }
+        }
+        .Paused => {
+            let dur = if ticked.remaining_secs == 0 {
+                phase_duration_secs(safe, ticked.phase)
+            } else {
+                ticked.remaining_secs
+            }
+            State {
+                status: .Running
+                remaining_secs: dur
+                ends_at_epoch_s: now_epoch_s + dur.to_i64()
+                ..ticked
+            }
+        }
+    }
+}
+
+/// Pauses the timer if running; leaves idle/paused unchanged.
+pub fn pause(state: State, cfg: Config, now_epoch_s: i64, today: str) -> State {
+    let safe = cfg.sanitized()
+    let ticked = tick(state, safe, now_epoch_s, today).state
+    match ticked.status {
+        .Running => {
+            let rem = effective_remaining(ticked, now_epoch_s)
+            if rem == 0 {
+                let dur = phase_duration_secs(safe, ticked.phase)
+                State {
+                    status: .Idle
+                    remaining_secs: dur
+                    ends_at_epoch_s: 0
+                    ..ticked
+                }
+            } else {
+                State {
+                    status: .Paused
+                    remaining_secs: rem
+                    ends_at_epoch_s: 0
+                    ..ticked
+                }
+            }
+        }
+        .Idle | .Paused => ticked
+    }
+}
+
+/// Toggles between Running and Paused/Idle.
+pub fn toggle(state: State, cfg: Config, now_epoch_s: i64, today: str) -> State {
+    let safe = cfg.sanitized()
+    let ticked = tick(state, safe, now_epoch_s, today).state
+    match ticked.status {
+        .Running => pause(ticked, safe, now_epoch_s, today)
+        .Idle | .Paused => start(ticked, safe, now_epoch_s, today)
+    }
+}
+
+/// Resets the current phase back to Idle at full duration.
+/// When `reset_all` is true, returns to `.Work` and clears cycle progress (keeps daily count).
+pub fn reset(state: State, cfg: Config, today: str, reset_all: bool) -> State {
+    let safe = cfg.sanitized()
+    let (synced, _) = sync_day(state, today)
+    let next_phase: Phase = if reset_all { .Work } else { synced.phase }
+    let next_cycle: u64 = if reset_all { 0 } else { synced.cycle_count }
+    State {
+        phase: next_phase
+        status: .Idle
+        remaining_secs: phase_duration_secs(safe, next_phase)
+        ends_at_epoch_s: 0
+        completed_today: synced.completed_today
+        cycle_count: next_cycle
+        today_date: synced.today_date
+    }
+}
+
+/// Skips to the next phase in Idle state without counting an incomplete work session.
+pub fn skip(state: State, cfg: Config, today: str) -> State {
+    let safe = cfg.sanitized()
+    let (synced, _) = sync_day(state, today)
+    let next_phase: Phase = match synced.phase {
+        .Work => {
+            let next_pos = synced.cycle_count + 1
+            if (next_pos % safe.long_break_interval) == 0 {
+                .LongBreak
+            } else {
+                .ShortBreak
+            }
+        }
+        .ShortBreak | .LongBreak => .Work
+    }
+    State {
+        phase: next_phase
+        status: .Idle
+        remaining_secs: phase_duration_secs(safe, next_phase)
+        ends_at_epoch_s: 0
+        completed_today: synced.completed_today
+        cycle_count: synced.cycle_count
+        today_date: synced.today_date
+    }
+}
+
+/// Formats seconds as `MM:SS` with zero padding (e.g. `04:09`, `25:00`, `120:00`).
+pub fn format_mmss(secs: u64) -> str {
+    let mins = secs / 60
+    let rem = secs % 60
+    let out: str = ""
+    if mins < 10 {
+        out.push("0")
+    }
+    std.text.push_u64(mut out, mins)
+    out.push(":")
+    if rem < 10 {
+        out.push("0")
+    }
+    std.text.push_u64(mut out, rem)
+    out
+}
+
+/// Current step inside the long-break cycle (`1..=interval`, or `0` before any work session).
+pub fn cycle_step(state: State, cfg: Config) -> u64 {
+    let safe = cfg.sanitized()
+    if state.cycle_count == 0 {
+        return 0
+    }
+    let rem = state.cycle_count % safe.long_break_interval
+    if rem == 0 { safe.long_break_interval } else { rem }
+}

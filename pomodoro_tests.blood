@@ -1,0 +1,412 @@
+namespace pomodoro
+
+priv struct AlertLog {
+    pub notifications: Vec<str>
+    pub sounds: Vec<str>
+    pub refreshes: Vec<str>
+}
+
+priv service AlertRecorderControl {
+    fn snapshot() -> AlertLog
+    fn clear()
+}
+
+priv layer RecordingAlerts: Alerts, AlertRecorderControl {
+    let state: std.sync.Shared<std.sync.Mutex<AlertLog>> =
+        std.sync.Shared.new_mutex<AlertLog>(AlertLog {
+            notifications: []
+            sounds: []
+            refreshes: []
+        })
+
+    fn notify(title: str, body: str, icon: str) {
+        let _ = icon
+        state.with_mutex { mut log =>
+            log.notifications.push("$title|$body")
+        }
+    }
+
+    fn play_sound(path: str) {
+        state.with_mutex { mut log =>
+            log.sounds.push(path.clone())
+        }
+    }
+
+    fn refresh_panel(genmon_id: str) {
+        state.with_mutex { mut log =>
+            if !genmon_id.is_empty() {
+                log.refreshes.push(genmon_id.clone())
+            }
+        }
+    }
+
+    fn snapshot() -> AlertLog {
+        state.with_mutex { mut log =>
+            let ns: Vec<str> = [s.clone() for s in log.notifications]
+            let ss: Vec<str> = [s.clone() for s in log.sounds]
+            let rs: Vec<str> = [s.clone() for s in log.refreshes]
+            AlertLog { notifications: ns, sounds: ss, refreshes: rs }
+        }
+    }
+
+    fn clear() {
+        state.with_mutex { mut log =>
+            log.notifications.clear()
+            log.sounds.clear()
+            log.refreshes.clear()
+        }
+    }
+}
+
+test "format_mmss handles zero, padding, and over-60 minutes" {
+    assert format_mmss(0) == "00:00"
+    assert format_mmss(5) == "00:05"
+    assert format_mmss(59) == "00:59"
+    assert format_mmss(60) == "01:00"
+    assert format_mmss(1500) == "25:00"
+    assert format_mmss(3661) == "61:01"
+}
+
+test "config sanitization clamps zero and excessive bounds" {
+    let bad = Config {
+        work_minutes: 0
+        short_break_minutes: 0
+        long_break_minutes: 9999
+        long_break_interval: 0
+        ..Config.defaults()
+    }
+    let safe = bad.sanitized()
+    assert safe.work_minutes == 1
+    assert safe.short_break_minutes == 1
+    assert safe.long_break_minutes == 1440
+    assert safe.long_break_interval == 1
+}
+
+test "start, pause, resume, and zero-write running tick" {
+    let cfg = Config.defaults()
+    let today = "2026-12-27"
+    let s0 = State.initial(cfg, today)
+    assert s0.phase == .Work
+    assert s0.status == .Idle
+    assert s0.remaining_secs == 1500
+
+    let s1 = start(s0, cfg, 1000, today)
+    assert s1.status == .Running
+    assert s1.ends_at_epoch_s == 2500
+
+    // Mid-interval tick should not require a disk write.
+    let t1 = tick(s1, cfg, 1300, today)
+    assert !t1.changed
+    assert t1.event == .None
+    assert effective_remaining(t1.state, 1300) == 1200
+
+    // Pause captures remaining seconds accurately.
+    let s2 = pause(t1.state, cfg, 1300, today)
+    assert s2.status == .Paused
+    assert s2.remaining_secs == 1200
+    assert s2.ends_at_epoch_s == 0
+
+    // Time passes while paused without changing remaining seconds.
+    let t2 = tick(s2, cfg, 5000, today)
+    assert !t2.changed
+    assert effective_remaining(t2.state, 5000) == 1200
+
+    // Resume computes a fresh end timestamp from the paused remainder.
+    let s3 = start(t2.state, cfg, 5000, today)
+    assert s3.status == .Running
+    assert s3.ends_at_epoch_s == 6200
+}
+
+test "full four-pomodoro cycle transitions to long break on fourth work session" {
+    let cfg = Config {
+        work_minutes: 1
+        short_break_minutes: 1
+        long_break_minutes: 2
+        long_break_interval: 4
+        ..Config.defaults()
+    }
+    let today = "2026-12-27"
+    let s = State.initial(cfg, today)
+    let now: i64 = 10000
+
+    for i in 1u64..=4u64 {
+        let running = start(s, cfg, now, today)
+        now += 60
+        let done = tick(running, cfg, now, today)
+        assert done.changed
+        let want_break: Phase = if i == 4 { .LongBreak } else { .ShortBreak }
+        assert done.event == .WorkDone { completed_today: i, next_phase: want_break }
+        assert done.state.phase == want_break
+        assert done.state.status == .Idle
+        assert done.state.completed_today == i
+
+        // Complete the break back to Work.
+        let brk = start(done.state, cfg, now, today)
+        now += if i == 4 { 120 } else { 60 }
+        let brk_done = tick(brk, cfg, now, today)
+        let want_evt: CompletionEvent = if i == 4 { .LongBreakDone } else { .ShortBreakDone }
+        assert brk_done.event == want_evt
+        assert brk_done.state.phase == .Work
+        assert brk_done.state.status == .Idle
+        s = brk_done.state
+    }
+    assert s.completed_today == 4
+}
+
+test "auto_start_breaks and auto_start_work start next interval immediately" {
+    let cfg = Config {
+        work_minutes: 2
+        short_break_minutes: 1
+        auto_start_breaks: true
+        auto_start_work: true
+        ..Config.defaults()
+    }
+    let today = "2026-12-27"
+    let s0 = start(State.initial(cfg, today), cfg, 1000, today)
+    let t1 = tick(s0, cfg, 1120, today)
+    assert t1.state.phase == .ShortBreak
+    assert t1.state.status == .Running
+    assert t1.state.ends_at_epoch_s == 1180
+
+    let t2 = tick(t1.state, cfg, 1180, today)
+    assert t2.state.phase == .Work
+    assert t2.state.status == .Running
+    assert t2.state.ends_at_epoch_s == 1300
+}
+
+test "day rollover clears daily counters while preserving active session" {
+    let cfg = Config.defaults()
+    let s = State {
+        phase: .Work
+        status: .Running
+        remaining_secs: 1500
+        ends_at_epoch_s: 2000
+        completed_today: 5
+        cycle_count: 5
+        today_date: "2026-12-27"
+    }
+    let res = tick(s, cfg, 1500, "2026-12-28")
+    assert res.changed
+    assert res.event == .None
+    assert res.state.status == .Running
+    assert res.state.ends_at_epoch_s == 2000
+    assert res.state.completed_today == 0
+    assert res.state.cycle_count == 0
+    assert res.state.today_date == "2026-12-28"
+}
+
+test "skip and reset preserve daily completed count" {
+    let cfg = Config.defaults()
+    let today = "2026-12-27"
+    let base = State {
+        phase: .Work
+        status: .Paused
+        remaining_secs: 400
+        ends_at_epoch_s: 0
+        completed_today: 3
+        cycle_count: 3
+        today_date: today.clone()
+    }
+    // 4th slot in cycle skips straight to LongBreak without incrementing completed_today.
+    let skipped = skip(base, cfg, today)
+    assert skipped.phase == .LongBreak
+    assert skipped.status == .Idle
+    assert skipped.completed_today == 3
+    assert skipped.remaining_secs == 900
+
+    let reset_phase = reset(skipped, cfg, today, false)
+    assert reset_phase.phase == .LongBreak
+    assert reset_phase.cycle_count == 3
+
+    let reset_everything = reset(skipped, cfg, today, true)
+    assert reset_everything.phase == .Work
+    assert reset_everything.cycle_count == 0
+    assert reset_everything.completed_today == 3
+}
+
+test "markup escaping and genmon rendering produce well-formed XML" {
+    assert escape_markup("a & <b> 'c' \"d\"") == "a &amp; &lt;b&gt; &apos;c&apos; &quot;d&quot;"
+    assert shell_quote("/home/me/my app/pomodoro's") == "'/home/me/my app/pomodoro'\\''s'"
+
+    let cfg = Config.defaults()
+    let state = State {
+        phase: .Work
+        status: .Running
+        remaining_secs: 1500
+        ends_at_epoch_s: 2500
+        completed_today: 2
+        cycle_count: 2
+        today_date: "2026-12-27"
+    }
+    let xml = render_genmon(state, cfg, 1005, "/home/user/.local/bin/pomodoro-xfce")
+    assert xml.contains("<txt>")
+    assert xml.contains("</txt>")
+    assert xml.contains("24:55")
+    assert xml.contains("· 2")
+    assert xml.contains("<txtclick>&apos;/home/user/.local/bin/pomodoro-xfce&apos; toggle</txtclick>")
+    assert xml.contains("<tool>")
+    assert xml.contains("Focus (Running)")
+    assert xml.contains("Today: <b>2</b> completed")
+    assert xml.contains("Click to pause")
+}
+
+test "property: state machine invariants hold across random action sequences" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let work_m = tape.uint_span(1, 60)
+    let short_m = tape.uint_span(1, 20)
+    let long_m = tape.uint_span(1, 45)
+    let interval = tape.uint_span(1, 6)
+    let cfg = Config {
+        work_minutes: work_m
+        short_break_minutes: short_m
+        long_break_minutes: long_m
+        long_break_interval: interval
+        auto_start_breaks: tape.bool()
+        auto_start_work: tape.bool()
+        ..Config.defaults()
+    }
+    let today = "2026-12-27"
+    let s = State.initial(cfg, today)
+    let now: i64 = 1000000
+    let prev_completed: u64 = 0
+
+    for _ in 0..50 {
+        let dt = tape.uint_span(0, 4000).to_i64()
+        now += dt
+        let op = tape.pick(6)
+        if op == 0 {
+            let res = tick(s, cfg, now, today)
+            s = res.state
+        } else if op == 1 {
+            s = start(s, cfg, now, today)
+        } else if op == 2 {
+            s = pause(s, cfg, now, today)
+        } else if op == 3 {
+            s = toggle(s, cfg, now, today)
+        } else if op == 4 {
+            s = reset(s, cfg, today, tape.bool())
+        } else {
+            s = skip(s, cfg, today)
+        }
+
+        // Daily completion count must be monotonic within the same day.
+        assert s.completed_today >= prev_completed
+        prev_completed = s.completed_today
+
+        // Phase duration invariants.
+        let dur = phase_duration_secs(cfg, s.phase)
+        let rem = effective_remaining(s, now)
+        assert rem <= dur
+
+        match s.status {
+            .Idle => {
+                assert s.remaining_secs == dur
+                assert s.ends_at_epoch_s == 0
+            }
+            .Paused => {
+                assert s.ends_at_epoch_s == 0
+                assert s.remaining_secs <= dur
+            }
+            .Running => {
+                assert s.ends_at_epoch_s > now
+            }
+        }
+
+        let xml = render_genmon(s, cfg, now, "/usr/local/bin/pomodoro-xfce")
+        assert xml.contains("<txt>")
+        assert xml.contains("</txt>")
+        assert xml.contains("<txtclick>")
+        assert xml.contains("<tool>")
+    }
+}
+
+@tag("native")
+test "end-to-end CLI lifecycle with MemFs, Clock.Test, Stdio.Capture, and RecordingAlerts" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Process.Test,
+        RecordingAlerts,
+    } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        // Advance clock to a realistic Unix timestamp (2026-12-27 ~12:00 UTC).
+        std.sys.Clock.Test.advance(std.time.seconds(1798372800))
+
+        // Initialize and customize config via CLI.
+        assert run_cli(["config", "init"]) == 0
+        assert run_cli(["config", "set", "work", "20"]) == 0
+        assert run_cli(["config", "set", "genmon-id", "genmon-21"]) == 0
+        std.sys.Stdio.Capture.clear_stdout()
+        AlertRecorderControl.clear()
+
+        // Initial render shows Ready 20:00.
+        assert run_cli(["render", "--bin", "/home/test/.local/bin/pomodoro-xfce"]) == 0
+        let out0 = std.sys.Stdio.Capture.stdout_text()?
+        assert out0.contains("20:00")
+        assert out0.contains("Focus (Ready)")
+        assert out0.contains("&apos;/home/test/.local/bin/pomodoro-xfce&apos; toggle")
+
+        // Click/toggle starts timer and refreshes configured GenMon plugin.
+        assert run_cli(["toggle"]) == 0
+        let after_toggle = AlertRecorderControl.snapshot()
+        assert after_toggle.refreshes.len() == 1
+        assert after_toggle.refreshes[0] == "genmon-21"
+
+        // Advance 5 minutes -> render shows 15:00 with no completion alerts yet.
+        std.sys.Clock.Test.advance(std.time.seconds(300))
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["render"]) == 0
+        let out1 = std.sys.Stdio.Capture.stdout_text()?
+        assert out1.contains("15:00")
+        assert out1.contains("Focus (Running)")
+        assert AlertRecorderControl.snapshot().notifications.len() == 0
+
+        // Advance remaining 15 minutes -> completion fires notification + sound ONCE.
+        std.sys.Clock.Test.advance(std.time.seconds(900))
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["render"]) == 0
+        let out2 = std.sys.Stdio.Capture.stdout_text()?
+        assert out2.contains("05:00")
+        assert out2.contains("Short Break (Ready)")
+        assert out2.contains("· 1")
+        let alerts_once = AlertRecorderControl.snapshot()
+        assert alerts_once.notifications.len() == 1
+        assert alerts_once.notifications[0].contains("Focus session complete!")
+        assert alerts_once.sounds.len() == 1
+
+        // Next 1-second poll must NOT emit duplicate notification or sound.
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        assert run_cli(["render"]) == 0
+        let alerts_twice = AlertRecorderControl.snapshot()
+        assert alerts_twice.notifications.len() == 1
+        assert alerts_twice.sounds.len() == 1
+
+        // Status prints readable output.
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["status"]) == 0
+        let st = std.sys.Stdio.Capture.stdout_text()?
+        assert st.contains("Short Break (Ready)")
+        assert st.contains("1 completed")
+
+        // Unknown command exits 2.
+        assert run_cli(["nonexistent"]) == 2
+    }
+}
+
+test "config set validates keys and values cleanly" {
+    let cfg = Config.defaults()
+    assert apply_config_set(cfg, "work", "30") is .Ok(_)
+    assert apply_config_set(cfg, "work", "0") is .Err(_)
+    assert apply_config_set(cfg, "work", "abc") is .Err(_)
+    assert apply_config_set(cfg, "sound", "false") is .Ok(_)
+    assert apply_config_set(cfg, "sound", "maybe") is .Err(_)
+    assert apply_config_set(cfg, "genmon-id", "genmon-21") is .Ok(_)
+    assert apply_config_set(cfg, "genmon-id", "") is .Ok(_)
+    assert apply_config_set(cfg, "genmon-id", "genmon-1:evil;rm") is .Err(_)
+    assert apply_config_set(cfg, "does-not-exist", "1") is .Err(_)
+    assert is_safe_genmon_id("genmon-42")
+    assert !is_safe_genmon_id("")
+    assert !is_safe_genmon_id("genmon:bad")
+}
