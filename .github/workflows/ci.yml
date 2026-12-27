@@ -7,126 +7,79 @@ on:
     branches: [main]
   workflow_dispatch:
 
-permissions:
-  contents: read
+# Deny-all default token permissions; each job requests only contents:read.
+permissions: {}
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+defaults:
+  run:
+    shell: bash
+
 env:
   BLOOD_VERSION: "0.0.25"
+  BLOOD_REPO_COMMIT: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
   BLOOD_INSTALLER_SHA256: "274a4dcb8b763c0f565110f77aa764f26b1d46dd071cbed569ecf195ede8adb3"
+  BLOOD_BIN_SHA256: "1b4f8035447afe307ce1c48239579948ddab8b0014e09f44661e7eafd63192de"
 
 jobs:
-  blood:
-    name: Blood check, lint, tests, and release build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Ensure Clang 16+ and lld are available
-        run: |
-          if ! command -v clang >/dev/null 2>&1 || ! command -v ld.lld >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends clang lld
-          fi
-          clang --version | head -n 1
-
-      - name: Install pinned Blood toolchain (SHA-256 verified)
-        run: |
-          tmp_dir="$(mktemp -d)"
-          trap 'rm -rf "$tmp_dir"' EXIT
-          curl -fsSL --proto '=https' --tlsv1.2 \
-            -o "$tmp_dir/install.sh" \
-            "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh"
-          printf '%s  %s\n' "$BLOOD_INSTALLER_SHA256" "$tmp_dir/install.sh" | sha256sum -c -
-          sh "$tmp_dir/install.sh" --version "$BLOOD_VERSION"
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-          "$HOME/.blood/bin/blood" --version
-
-      - name: Verify package.blood toolchain pin matches CI
-        run: |
-          grep -Fq -- "toolchain: \"${BLOOD_VERSION}\"" package.blood
-
-      - name: Type, ownership, effect, and capability check
-        run: blood check
-
-      - name: Static lint check
-        run: blood lint
-
-      - name: Full native + VM test suite
-        run: blood test
-
-      - name: Extended property-based test sweep (100 seeds)
-        run: blood test --engine vm -k "property:" --seeds 0:100
-
-      - name: Build release binary and run live smoke + security tests
-        run: |
-          tmp_dir="$(mktemp -d)"
-          trap 'rm -rf "$tmp_dir"' EXIT
-          bin="$tmp_dir/pomodoro-xfce"
-          blood build --release -o "$bin"
-
-          export POMODORO_XFCE_CONFIG="$tmp_dir/cfg/pomodoro-xfce/config.json"
-          export POMODORO_XFCE_STATE="$tmp_dir/state/pomodoro-xfce/state.json"
-
-          "$bin" version
-          "$bin" config init
-          "$bin" config set sound false
-          "$bin" config set notifications false
-
-          "$bin" toggle
-          out_run="$("$bin" render)"
-          printf '%s' "$out_run" | grep -Fq "Focus (Running)"
-          printf '%s' "$out_run" | grep -Fq "<txtclick>'$bin' toggle</txtclick>"
-
-          "$bin" pause
-          "$bin" render | grep -Fq "Focus (Paused)"
-
-          "$bin" skip
-          "$bin" render | grep -Fq "Short Break (Ready)"
-
-          "$bin" reset --all
-          "$bin" render | grep -Fq "25:00"
-
-          # Verify owner-only permissions on created dirs (700) and files (600).
-          test "$(stat -c '%a' "$tmp_dir/cfg/pomodoro-xfce")" = "700"
-          test "$(stat -c '%a' "$POMODORO_XFCE_CONFIG")" = "600"
-          test "$(stat -c '%a' "$tmp_dir/state/pomodoro-xfce")" = "700"
-          test "$(stat -c '%a' "$POMODORO_XFCE_STATE")" = "600"
-
-          # Verify hostile inputs are rejected with exit code 2.
-          set +e
-          "$bin" render --bin '/tmp/evil</txtclick>' >/dev/null 2>&1; rc1=$?
-          "$bin" config set genmon-id 'genmon-1:bad' >/dev/null 2>&1; rc2=$?
-          "$bin" config set work-sound '../etc/passwd' >/dev/null 2>&1; rc3=$?
-          set -e
-          test "$rc1" -eq 2
-          test "$rc2" -eq 2
-          test "$rc3" -eq 2
-
-  scripts-and-security:
-    name: Shell scripts, uninstall test, and security guardrails
+  policy-and-scripts:
+    name: Security guardrails, shell linting, and uninstall test
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          submodules: false
+          lfs: false
+          fetch-depth: 1
+
+      - name: Enforce static security & secret-leak guardrails
+        run: |
+          set -euo pipefail
+
+          # 1. Verify package.blood has no FFI, network capability, or external dependencies.
+          if grep -Eq 'allow_ffi|ffi:|\.Net|deps:|test_deps:|grants:' package.blood; then
+            echo "error: forbidden capability, FFI, or external dependency found in package.blood" >&2
+            exit 1
+          fi
+
+          # 2. Verify NO Blood file (including tests) uses Unsafe, C FFI, or shell execution.
+          mapfile -t blood_files < <(find . -maxdepth 3 -name '*.blood' -type f | sort)
+          test "${#blood_files[@]}" -gt 0
+          if grep -En 'std\.Unsafe|extern service|@export|@c_fn|std\.os\.Libc|command\("sh"\)|command\("/bin/sh"\)' "${blood_files[@]}"; then
+            echo "error: forbidden unsafe/FFI/shell construct found in Blood files" >&2
+            exit 1
+          fi
+
+          # 3. Verify no private keys, API tokens, or personal emails were committed (fail-closed on grep errors).
+          set +e
+          git grep -En -e '-----BEGIN [A-Z ]*PRIVATE KEY-----|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' -- . ':!*.lock'
+          rc=$?
+          set -e
+          if [ "$rc" -eq 0 ]; then
+            echo "error: potential secret, private key, or email address found in tracked files" >&2
+            exit 1
+          elif [ "$rc" -ne 1 ]; then
+            echo "error: secret-leak scan failed unexpectedly (exit $rc)" >&2
+            exit 1
+          fi
 
       - name: Check shell script syntax and ShellCheck
         run: |
+          set -euo pipefail
           bash -n scripts/install-xfce.sh scripts/uninstall-xfce.sh
           shellcheck scripts/install-xfce.sh scripts/uninstall-xfce.sh
 
-      - name: Verify uninstall-xfce.sh in isolated sandbox
+      - name: Verify uninstall-xfce.sh in scrubbed-env isolated sandbox
         run: |
+          set -euo pipefail
           sandbox="$(mktemp -d)"
           trap 'rm -rf "$sandbox"' EXIT
 
@@ -137,14 +90,19 @@ jobs:
           printf '{}' > "$sandbox/.local/state/pomodoro-xfce/state.json"
           printf 'Command=/home/user/.local/bin/pomodoro-xfce render\n' > "$sandbox/.config/xfce4/panel/genmon-21.rc"
 
+          # Run under scrubbed env -i so no GITHUB_* or ACTIONS_* variables are exposed.
+          run_uninstall() {
+            env -i PATH="/usr/bin:/bin" HOME="$sandbox" ./scripts/uninstall-xfce.sh "$@"
+          }
+
           # Dry run removes nothing
-          HOME="$sandbox" XDG_CONFIG_HOME="" XDG_STATE_HOME="" ./scripts/uninstall-xfce.sh --dry-run
+          run_uninstall --dry-run
           test -f "$sandbox/.local/bin/pomodoro-xfce"
           test -f "$sandbox/.config/pomodoro-xfce/config.json"
           test -f "$sandbox/.local/state/pomodoro-xfce/state.json"
 
           # --keep-config removes binary + state, keeps config
-          HOME="$sandbox" XDG_CONFIG_HOME="" XDG_STATE_HOME="" ./scripts/uninstall-xfce.sh --keep-config
+          run_uninstall --keep-config
           test ! -e "$sandbox/.local/bin/pomodoro-xfce"
           test ! -e "$sandbox/.local/state/pomodoro-xfce"
           test -f "$sandbox/.config/pomodoro-xfce/config.json"
@@ -153,7 +111,7 @@ jobs:
           printf 'bin' > "$sandbox/.local/bin/pomodoro-xfce"
           mkdir -p "$sandbox/.local/state/pomodoro-xfce"
           printf '{}' > "$sandbox/.local/state/pomodoro-xfce/state.json"
-          HOME="$sandbox" XDG_CONFIG_HOME="" XDG_STATE_HOME="" ./scripts/uninstall-xfce.sh
+          run_uninstall
           test ! -e "$sandbox/.local/bin/pomodoro-xfce"
           test ! -e "$sandbox/.config/pomodoro-xfce"
           test ! -e "$sandbox/.local/state/pomodoro-xfce"
@@ -161,20 +119,131 @@ jobs:
           # Symlink refusal
           printf 'precious' > "$sandbox/precious.txt"
           ln -s "$sandbox/precious.txt" "$sandbox/.local/bin/pomodoro-xfce"
-          HOME="$sandbox" XDG_CONFIG_HOME="" XDG_STATE_HOME="" ./scripts/uninstall-xfce.sh
+          run_uninstall
           test -L "$sandbox/.local/bin/pomodoro-xfce"
           test -f "$sandbox/precious.txt"
 
-      - name: Enforce security policy guardrails
+  blood:
+    name: Blood check, lint, tests, and release build
+    needs: [policy-and-scripts]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: false
+          lfs: false
+          fetch-depth: 1
+
+      - name: Ensure Clang 16+ and lld are available
         run: |
-          # No network capability, FFI, or external deps in package.blood
-          if grep -Eq 'allow_ffi|ffi:|\.Net|deps:' package.blood; then
-            echo "error: forbidden capability, FFI, or external dep found in package.blood" >&2
-            exit 1
+          set -euo pipefail
+          if ! command -v clang >/dev/null 2>&1 || ! command -v ld.lld >/dev/null 2>&1; then
+            sudo DEBIAN_FRONTEND=noninteractive apt-get update
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends clang lld
           fi
-          # No Unsafe, extern service, or shell invocation in non-test Blood sources
-          if grep -En 'std\.Unsafe|extern service|command\("sh"\)|command\("/bin/sh"\)' \
-             model.blood clock.blood store.blood genmon.blood notify.blood main.blood; then
-            echo "error: forbidden unsafe/FFI/shell construct found in Blood sources" >&2
-            exit 1
-          fi
+          clang --version | head -n 1
+
+      - name: Install commit-pinned Blood toolchain (double SHA-256 verified)
+        run: |
+          set -euo pipefail
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          curl -fsSL --proto '=https' --tlsv1.2 \
+            -o "$tmp_dir/install.sh" \
+            "https://raw.githubusercontent.com/anomalyco/blood/${BLOOD_REPO_COMMIT}/tools/install/install.sh"
+          printf '%s  %s\n' "$BLOOD_INSTALLER_SHA256" "$tmp_dir/install.sh" | sha256sum -c -
+          sh "$tmp_dir/install.sh" --version "$BLOOD_VERSION"
+          # Verify exact SHA-256 of the installed compiler binary before executing it.
+          printf '%s  %s\n' "$BLOOD_BIN_SHA256" "$HOME/.blood/toolchains/v${BLOOD_VERSION}/blood" | sha256sum -c -
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Verify package.blood toolchain pin matches CI
+        run: |
+          set -euo pipefail
+          grep -Fq -- "toolchain: \"${BLOOD_VERSION}\"" package.blood
+
+      - name: Type, ownership, effect, and capability check (offline)
+        env:
+          BLOOD_OFFLINE: "1"
+          BLOOD_TOOLCHAIN_AUTO: "0"
+        run: blood check
+
+      - name: Static lint check (offline)
+        env:
+          BLOOD_OFFLINE: "1"
+          BLOOD_TOOLCHAIN_AUTO: "0"
+        run: blood lint
+
+      - name: Full native + VM test suite (offline)
+        env:
+          BLOOD_OFFLINE: "1"
+          BLOOD_TOOLCHAIN_AUTO: "0"
+        run: blood test
+
+      - name: Extended property-based test sweep (100 seeds, offline)
+        env:
+          BLOOD_OFFLINE: "1"
+          BLOOD_TOOLCHAIN_AUTO: "0"
+        run: blood test --engine vm -k "property:" --seeds 0:100
+
+      - name: Build release binary and run scrubbed-env smoke + security tests
+        env:
+          BLOOD_OFFLINE: "1"
+          BLOOD_TOOLCHAIN_AUTO: "0"
+        run: |
+          set -euo pipefail
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          bin="$tmp_dir/pomodoro-xfce"
+          blood build --release -o "$bin"
+
+          cfg="$tmp_dir/cfg/pomodoro-xfce/config.json"
+          st="$tmp_dir/state/pomodoro-xfce/state.json"
+
+          # Execute built binary under scrubbed env -i with zero runner env vars.
+          run_bin() {
+            env -i PATH="/usr/bin:/bin" HOME="$tmp_dir" \
+              POMODORO_XFCE_CONFIG="$cfg" POMODORO_XFCE_STATE="$st" \
+              "$bin" "$@"
+          }
+
+          run_bin version
+          run_bin config init
+          run_bin config set sound false
+          run_bin config set notifications false
+
+          run_bin toggle
+          out_run="$(run_bin render)"
+          printf '%s' "$out_run" | grep -Fq "Focus (Running)"
+          printf '%s' "$out_run" | grep -Fq "<txtclick>'$bin' toggle</txtclick>"
+
+          run_bin pause
+          run_bin render | grep -Fq "Focus (Paused)"
+
+          run_bin skip
+          run_bin render | grep -Fq "Short Break (Ready)"
+
+          run_bin reset --all
+          run_bin render | grep -Fq "25:00"
+
+          # Verify owner-only permissions on created dirs (700) and files (600).
+          test "$(stat -c '%a' "$tmp_dir/cfg/pomodoro-xfce")" = "700"
+          test "$(stat -c '%a' "$cfg")" = "600"
+          test "$(stat -c '%a' "$tmp_dir/state/pomodoro-xfce")" = "700"
+          test "$(stat -c '%a' "$st")" = "600"
+
+          # Verify hostile inputs are rejected with exit code 2.
+          set +e
+          run_bin render --bin '/tmp/evil</txtclick>' >/dev/null 2>&1; rc1=$?
+          run_bin config set genmon-id 'genmon-1:bad' >/dev/null 2>&1; rc2=$?
+          run_bin config set work-sound '../etc/passwd' >/dev/null 2>&1; rc3=$?
+          set -e
+          test "$rc1" -eq 2
+          test "$rc2" -eq 2
+          test "$rc3" -eq 2
