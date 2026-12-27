@@ -59,9 +59,11 @@ PANEL_DIR="$HOME/.config/xfce4/panel"
 DETECTED_GENMON=""
 if [ -d "$PANEL_DIR" ]; then
     for rc in "$PANEL_DIR"/genmon-*.rc; do
-        [ -f "$rc" ] && [ ! -L "$rc" ] || continue
+        if [ ! -f "$rc" ] || [ -L "$rc" ]; then
+            continue
+        fi
         if grep -Fq -- "pomodoro-xfce" "$rc" 2>/dev/null; then
-            CANDIDATE="$(basename "$rc" .rc)"
+            CANDIDATE="$(basename -- "$rc" .rc)"
             if [[ "$CANDIDATE" =~ ^genmon-[0-9]+$ ]]; then
                 DETECTED_GENMON="$CANDIDATE"
                 break
