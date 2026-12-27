@@ -73,7 +73,7 @@ safe_rmdir_empty() {
         return
     fi
     if [ "$DRY_RUN" -eq 1 ]; then
-        if [ -z "$(ls -A -- "$dir" 2>/dev/null)" ]; then
+        if [ -z "$(find "$dir" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]; then
             echo "[dry-run] would remove empty dir: $dir"
         else
             echo "[dry-run] dir would be removed if empty: $dir"
