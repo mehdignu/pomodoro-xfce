@@ -1,6 +1,10 @@
+<p align="center">
+  <img src="docs/banner.png" alt="pomodoro-xfce — XFCE Panel Pomodoro Timer built with Blood" width="100%">
+</p>
+
 # pomodoro-xfce
 
-A lightweight Pomodoro timer widget for the **XFCE Panel** (`xfce4-genmon-plugin`), written in [Blood](https://blood-lang.org).
+A lightweight, security-hardened Pomodoro timer widget for the **XFCE Panel** (`xfce4-genmon-plugin`), written in [Blood](https://blood-lang.org).
 
 ## 1. Install (Debian / XFCE)
 
