@@ -217,6 +217,54 @@ pub fn render_genmon(state: State, cfg: Config, now_epoch_s: i64, self_bin: str)
     out
 }
 
+/// Renders structured line-based panel fields for the native XFCE4 panel plugin (`libpomodoro-xfce.so`).
+/// Avoids JSON or XML parsing in C while keeping exact Blood Pango markup and tooltip formatting.
+pub fn render_panel_fields(state: State, cfg: Config, now_epoch_s: i64) -> str {
+    let safe = cfg.sanitized()
+    let rem = effective_remaining(state, now_epoch_s)
+    let mmss = format_mmss(rem)
+    let color = active_color(state, safe)
+    let icon = match state.status {
+        .Paused => "⏸"
+        .Idle | .Running => state.phase.icon()
+    }
+    let weight = match state.status {
+        .Idle => "normal"
+        .Running | .Paused => "bold"
+    }
+
+    let markup: str = "<span foreground='$color' weight='$weight'>$icon $mmss</span>"
+    if safe.show_daily_count && state.completed_today > 0 {
+        let count_str = std.text.show(state.completed_today)
+        markup.push("<span foreground='#95A5A6' size='small'> · $count_str</span>")
+    }
+
+    let status_key = match state.status {
+        .Idle => "Idle"
+        .Running => "Running"
+        .Paused => "Paused"
+    }
+    let phase_lbl = escape_markup(state.phase.label())
+    let status_lbl = escape_markup(state.status.label())
+    let today_count = std.text.show(state.completed_today)
+    let step = std.text.show(cycle_step(state, safe))
+    let interval = std.text.show(safe.long_break_interval)
+    let click_hint = match state.status {
+        .Idle => "Left-click: start · Right-click: menu"
+        .Running => "Left-click: pause · Right-click: menu"
+        .Paused => "Left-click: resume · Right-click: menu"
+    }
+
+    let out: str = ""
+    out.push("STATUS=$status_key\n")
+    out.push("MARKUP=$markup\n")
+    out.push("TOOLTIP_LINE=<b>Pomodoro Timer</b> — $phase_lbl ($status_lbl)\n")
+    out.push("TOOLTIP_LINE=Remaining: <b>$mmss</b>\n")
+    out.push("TOOLTIP_LINE=Today: <b>$today_count</b> completed · Cycle: $step/$interval\n")
+    out.push("TOOLTIP_LINE=<i>$click_hint</i>\n")
+    out
+}
+
 /// Renders a human-readable terminal summary for `pomodoro-xfce status`.
 pub fn render_status(
     state: State,

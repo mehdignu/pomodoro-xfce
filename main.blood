@@ -129,6 +129,7 @@ priv fn help_text() -> str {
     s.push("pomodoro-xfce $VERSION — XFCE Generic Monitor Pomodoro timer written in Blood\n\n")
     s.push("Usage:\n")
     s.push("  pomodoro-xfce [render] [--bin PATH]   Output XFCE GenMon XML (default command)\n")
+    s.push("  pomodoro-xfce panel                   Output structured fields for native XFCE plugin\n")
     s.push("  pomodoro-xfce toggle                  Start/resume if stopped, pause if running\n")
     s.push("  pomodoro-xfce start                   Start or resume the current interval\n")
     s.push("  pomodoro-xfce pause                   Pause a running interval\n")
@@ -208,6 +209,17 @@ pub fn run_cli(args: Vec<str>) -> u8 needs {
         let self_bin = resolve_self_bin(override_bin)
         let xml = render_genmon(ticked.state, cfg, now.epoch_s, self_bin)
         write_stdout(xml)
+        return 0
+    }
+
+    if cmd == "panel" {
+        let ticked = tick(loaded, cfg, now.epoch_s, now.today_date)
+        if ticked.changed {
+            let _ = persist_state(ticked.state)
+        }
+        dispatch_completion(ticked.event, cfg)
+        let fields = render_panel_fields(ticked.state, cfg, now.epoch_s)
+        let _ = write_stdout(fields)
         return 0
     }
 

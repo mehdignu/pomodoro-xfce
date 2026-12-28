@@ -4,43 +4,47 @@
 
 # pomodoro-xfce
 
-A lightweight, security-hardened Pomodoro timer widget for the **XFCE Panel** (`xfce4-genmon-plugin`), written in [Blood](https://blood-lang.org).
+A lightweight, security-hardened native **XFCE Panel** Pomodoro timer widget, written in [Blood](https://blood-lang.org).
 
 ## 1. Install (Debian / XFCE)
 
 ```bash
-# Install Clang 16+ (required by Blood), XFCE Generic Monitor, notifications, and GTK3 bindings
-sudo apt install clang lld xfce4-genmon-plugin libnotify-bin python3-gi gir1.2-gtk-3.0
+# Install Clang 16+ (required by Blood), XFCE panel headers, notifications, and GTK3 bindings
+sudo apt install clang lld libxfce4panel-2.0-dev pkg-config libnotify-bin python3-gi gir1.2-gtk-3.0
 
 # Install Blood (verifies SHA-256 checksums)
 curl -fsSL https://blood-lang.org/install.sh | sh
 export PATH="$HOME/.blood/bin:$PATH"
 
-# Clone, test, and install CLI + GTK3 GUI + Applications menu entry
+# Clone, test, and install CLI + GTK3 GUI + native XFCE panel plugin
 git clone https://github.com/mehdignu/pomodoro-xfce.git
 cd pomodoro-xfce
 ./scripts/install-xfce.sh
 ```
 
+*(Prefer not to install the system panel plugin? Pass `--no-panel-plugin` and use `xfce4-genmon-plugin` with `~/.local/bin/pomodoro-xfce render`.)*
+
 ## 2. Add to Your XFCE Panel
 
-1. Right-click your XFCE panel → **Panel** → **Add New Items…** → add **Generic Monitor**.
-2. Right-click the new widget → **Properties**:
-   - **Command:** `/home/<your-user>/.local/bin/pomodoro-xfce render`
-   - **Label:** unchecked
-   - **Period (s):** `1.00`
-3. *(Optional)* Run `./scripts/install-xfce.sh` once more so clicks and shortcuts refresh the panel immediately instead of waiting up to 1 second.
+1. Right-click your XFCE panel → **Panel** → **Add New Items…**
+2. Select **Pomodoro Timer** and click **Add**.
+
+That's it—no manual command or polling configuration required.
 
 ## 3. How to Use
 
-- **Panel click:** Left-click the panel timer to start, pause, or resume.
-- **GUI window:** Open **Applications → Accessories → Pomodoro Timer** (or run `~/.local/bin/pomodoro-xfce-ui`) for full visual controls, a progress bar, and an expandable Settings panel (`Space` start/pause, `R` reset, `S` skip, `Esc` close).
-  - Want clicking the panel timer to open the GUI instead? Toggle **Open GUI on panel click** inside Settings (or run `pomodoro-xfce config set click-action gui`).
-- **Hover** over the panel widget to see phase, remaining time, daily count, and cycle progress.
+- **Left-click** the timer on the panel to **Start**, **Pause**, or **Resume** immediately.
+- **Right-click** the timer on the panel for the native menu:
+  - **Start / Pause / Resume**
+  - **Open GUI** (opens the GTK3 control & settings window)
+  - **Reset** / **Reset Cycle**
+  - **Skip Phase**
+  - **Exit (Remove from Panel)**
+- **GUI window:** Also available under **Applications → Accessories → Pomodoro Timer** (or `~/.local/bin/pomodoro-xfce-ui`) with live progress bar, keyboard shortcuts (`Space`, `R`, `S`, `Esc`), and collapsible Settings.
 - **Panel icons:** `🍅` Focus · `☕` Short break · `🌿` Long break · `⏸` Paused · `· N` Completed today.
 - **Alerts:** Sends a desktop notification and plays a sound chime when an interval finishes.
 
-### CLI Commands
+### CLI Commands & Keyboard Shortcuts
 
 | Command | Action |
 | --- | --- |
@@ -51,17 +55,11 @@ cd pomodoro-xfce
 | `pomodoro-xfce status [--json]` | Print current status (or JSON snapshot) |
 | `pomodoro-xfce config` | Show active JSON config (`config path` prints path) |
 
-### Keyboard Shortcuts (Optional)
-
-In **XFCE Settings → Keyboard → Application Shortcuts**, bind:
-- `/home/<your-user>/.local/bin/pomodoro-xfce toggle` — Start / Pause
-- `/home/<your-user>/.local/bin/pomodoro-xfce-ui` — Open Pomodoro GUI
-- `/home/<your-user>/.local/bin/pomodoro-xfce reset` — Reset
-- `/home/<your-user>/.local/bin/pomodoro-xfce skip` — Skip phase
+You can bind any command (or `~/.local/bin/pomodoro-xfce-ui`) in **XFCE Settings → Keyboard → Application Shortcuts**.
 
 ## 4. Configure
 
-Update settings via CLI or edit `~/.config/pomodoro-xfce/config.json` directly:
+Edit via the GUI **Settings** expander, `~/.config/pomodoro-xfce/config.json`, or CLI:
 
 ```bash
 pomodoro-xfce config set work 50                # Focus minutes (default: 25)
@@ -81,23 +79,22 @@ Files (XDG-compliant, overridable via `POMODORO_XFCE_CONFIG` and `POMODORO_XFCE_
 
 ## 5. Uninstall
 
-Remove the panel widget (right-click it → **Remove**) and run:
+Right-click **Pomodoro Timer** on the panel → **Exit (Remove from Panel)**, then run:
 
 ```bash
 ./scripts/uninstall-xfce.sh
 ```
 
-This removes `~/.local/bin/pomodoro-xfce`, `~/.local/bin/pomodoro-xfce-ui`, the desktop menu entry, and the config/state files and directories cleanly (pass `--dry-run` to preview or `--keep-config` to keep `config.json`). If you added XFCE keyboard shortcuts, remove them in **Settings → Keyboard → Application Shortcuts**.
+This removes the CLI, GTK3 GUI, desktop menu entry, native XFCE panel plugin files, and config/state files cleanly (pass `--dry-run` to preview or `--keep-config` to keep `config.json`).
 
 ## Security & Testing
 
-- **Minimal surface:** Zero network access, zero FFI/unsafe code, zero third-party packages (`caps: [.Clock, .Env, .Fs, .Process, .Stdio]`).
-- **Hardened execution:** No shell (`sh -c`) calls; system helpers are invoked directly with `--` terminators and validated inputs. Config/state reads refuse symlinks/FIFOs (64 KiB cap) and write atomically with `0600` permissions.
+- **Minimal surface:** Blood core has zero network access, zero FFI/unsafe code, and zero third-party deps (`caps: [.Clock, .Env, .Fs, .Process, .Stdio]`).
+- **Hardened execution:** Zero shell calls anywhere; native panel plugin compiles with `-Wall -Wextra -Werror -fstack-protector-strong -D_FORTIFY_SOURCE=2 -Wl,-z,relro,-z,now` and runs isolated (`X-XFCE-Internal=false`). Config/state reads refuse symlinks/FIFOs (64 KiB cap) and write atomically (`0600` in `0700` dirs).
 
 ```bash
-blood check && blood lint
-blood test                                           # Full suite (requires Clang 16+)
-blood test --engine vm --skip-tag native             # Pure + property tests without Clang
+blood check && blood lint && blood test
+python3 -m unittest discover -s ui -p 'test_*.py'
 ```
 
 ## License

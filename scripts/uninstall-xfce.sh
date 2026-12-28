@@ -107,7 +107,40 @@ else
     echo "kept config (--keep-config): $CONFIG_FILE"
 fi
 
-# 4. Check for active XFCE Generic Monitor panel items still pointing at pomodoro-xfce
+# 4. Remove native XFCE4 panel plugin system files if installed
+safe_rm_root_file() {
+    local target="$1"
+    if [ -L "$target" ]; then
+        echo "skip: refusing to remove symlink $target (remove manually if intended)" >&2
+        return
+    fi
+    if [ -f "$target" ]; then
+        if [ "$DRY_RUN" -eq 1 ]; then
+            echo "[dry-run] would remove system plugin file: $target"
+        elif [ -w "$(dirname -- "$target")" ]; then
+            rm -f -- "$target"
+            echo "removed file: $target"
+        else
+            sudo rm -f -- "$target"
+            echo "removed system file: $target"
+        fi
+        REMOVED_ANY=1
+    fi
+}
+
+PANEL_PLUGIN_FILES=(
+    "/usr/share/xfce4/panel/plugins/pomodoro-xfce.desktop"
+)
+for so_cand in /usr/lib/*/xfce4/panel/plugins/libpomodoro-xfce.so /usr/lib/xfce4/panel/plugins/libpomodoro-xfce.so; do
+    if [ -f "$so_cand" ] || [ -L "$so_cand" ]; then
+        PANEL_PLUGIN_FILES+=("$so_cand")
+    fi
+done
+for sys_file in "${PANEL_PLUGIN_FILES[@]}"; do
+    safe_rm_root_file "$sys_file"
+done
+
+# 5. Check for active XFCE Generic Monitor panel items still pointing at pomodoro-xfce
 PANEL_DIR="$HOME/.config/xfce4/panel"
 FOUND_GENMON=()
 if [ -d "$PANEL_DIR" ]; then

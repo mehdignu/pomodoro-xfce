@@ -1,0 +1,10 @@
+[Xfce Panel]
+Type=X-XFCE-PanelPlugin
+Encoding=UTF-8
+Name=Pomodoro Timer
+Comment=Focus timer for the XFCE panel built with Blood
+Icon=appointment-soon
+X-XFCE-Module=pomodoro-xfce
+X-XFCE-Internal=false
+X-XFCE-Unique=true
+X-XFCE-API=2.0

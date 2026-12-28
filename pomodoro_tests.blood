@@ -534,4 +534,10 @@ test "status snapshot JSON round-trip and click_action gui target" {
     let xml = render_genmon(state, cfg, 1300, "/home/user/.local/bin/pomodoro-xfce")
     assert xml.contains("<txtclick>'/home/user/.local/bin/pomodoro-xfce-ui'</txtclick>")
     assert xml.contains("Click to open controls")
+
+    let panel_out = render_panel_fields(state, cfg, 1300)
+    assert panel_out.contains("STATUS=Running\n")
+    assert panel_out.contains("MARKUP=<span foreground='#FF6B6B' weight='bold'>🍅 25:00</span>")
+    assert panel_out.contains("TOOLTIP_LINE=<b>Pomodoro Timer</b> — Focus (Running)\n")
+    assert panel_out.contains("TOOLTIP_LINE=<i>Left-click: pause · Right-click: menu</i>\n")
 }

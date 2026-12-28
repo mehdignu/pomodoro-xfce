@@ -64,7 +64,13 @@ jobs:
             exit 1
           fi
 
-          # 4. Verify no private keys, API tokens, or personal emails were committed (fail-closed on grep errors).
+          # 4. Verify native XFCE C panel plugin uses no shell execution or PATH-searching spawn.
+          if grep -En '\bsystem\(|\bpopen\(|g_spawn_command_line|G_SPAWN_SEARCH_PATH|\bexecvp\(|\bexeclp\(' panel-plugin/pomodoro-panel.c; then
+            echo "error: forbidden shell or PATH-search function found in panel-plugin/pomodoro-panel.c" >&2
+            exit 1
+          fi
+
+          # 5. Verify no private keys, API tokens, or personal emails were committed (fail-closed on grep errors).
           set +e
           git grep -En -e '-----BEGIN [A-Z ]*PRIVATE KEY-----|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' -- . ':!*.lock'
           rc=$?
@@ -256,6 +262,10 @@ jobs:
           run_bin reset --all
           run_bin render | grep -Fq "25:00"
           run_bin status --json | grep -Fq '"formatted_time":"25:00"'
+          panel_out="$(run_bin panel)"
+          printf '%s' "$panel_out" | grep -Fq "STATUS=Idle"
+          printf '%s' "$panel_out" | grep -Fq "MARKUP="
+          printf '%s' "$panel_out" | grep -Fq "TOOLTIP_LINE="
 
           # Verify owner-only permissions on created dirs (700) and files (600).
           test "$(stat -c '%a' "$tmp_dir/cfg/pomodoro-xfce")" = "700"
@@ -272,3 +282,43 @@ jobs:
           test "$rc1" -eq 2
           test "$rc2" -eq 2
           test "$rc3" -eq 2
+
+  panel-plugin:
+    name: Native XFCE4 panel plugin build and binary hardening check
+    needs: [policy-and-scripts]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: false
+          lfs: false
+          fetch-depth: 1
+
+      - name: Install XFCE4 panel development headers
+        run: |
+          set -euo pipefail
+          sudo DEBIAN_FRONTEND=noninteractive apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            clang libxfce4panel-2.0-dev pkg-config
+
+      - name: Build native XFCE4 panel plugin (-Wall -Wextra -Werror)
+        run: |
+          set -euo pipefail
+          make -C panel-plugin CC=clang
+
+      - name: Verify exported XFCE symbol, Full RELRO, and zero shell imports
+        run: |
+          set -euo pipefail
+          so="panel-plugin/libpomodoro-xfce.so"
+          nm -D --defined-only "$so" | grep -Fq "xfce_panel_module_init"
+          readelf -l "$so" | grep -Fq "GNU_RELRO"
+          readelf -d "$so" | grep -Fq "BIND_NOW"
+          if nm -D --undefined-only "$so" | grep -Eq '\b(system|popen|g_spawn_command_line_sync|g_spawn_command_line_async)\b'; then
+            echo "error: forbidden shell symbol imported in $so" >&2
+            exit 1
+          fi

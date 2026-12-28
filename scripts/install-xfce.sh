@@ -1,6 +1,33 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+INSTALL_PANEL_PLUGIN=1
+
+usage() {
+    cat <<'EOF'
+Usage: ./scripts/install-xfce.sh [options]
+
+Builds and installs the pomodoro-xfce Blood CLI, GTK3 GUI, Applications menu entry,
+and (when libxfce4panel-2.0-dev is installed) the native XFCE4 panel plugin.
+
+Options:
+  --no-panel-plugin  Skip building/installing the native XFCE4 panel plugin (.so)
+  -h, --help         Show this help
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --no-panel-plugin) INSTALL_PANEL_PLUGIN=0 ;;
+        -h|--help) usage; exit 0 ;;
+        *)
+            echo "error: unknown option '$1' (run with --help)" >&2
+            exit 2
+            ;;
+    esac
+    shift
+done
+
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 INSTALL_DIR="${INSTALL_DIR:-$HOME/.local/bin}"
 BIN_PATH="$INSTALL_DIR/pomodoro-xfce"
@@ -42,7 +69,8 @@ done
 STAGE_BIN="$(mktemp "$INSTALL_DIR/.pomodoro-xfce.XXXXXX")"
 STAGE_UI="$(mktemp "$INSTALL_DIR/.pomodoro-xfce-ui.XXXXXX")"
 STAGE_DESKTOP="$(mktemp "$APPS_DIR/.pomodoro-xfce.desktop.XXXXXX")"
-trap 'rm -f -- "$STAGE_BIN" "$STAGE_UI" "$STAGE_DESKTOP"' EXIT
+STAGE_SO=""
+trap 'rm -f -- "$STAGE_BIN" "$STAGE_UI" "$STAGE_DESKTOP" "${STAGE_SO:-}"' EXIT
 
 echo "==> Checking, linting, and testing pomodoro-xfce..."
 (
@@ -90,12 +118,60 @@ StartupNotify=true
 EOF
 chmod 0644 "$STAGE_DESKTOP"
 mv -f -- "$STAGE_DESKTOP" "$DESKTOP_PATH"
+
+# Build & install native XFCE4 panel plugin (selectable directly in Panel -> Add New Items...)
+PANEL_PLUGIN_INSTALLED=0
+PANEL_SO_DEST=""
+PANEL_DESKTOP_DEST=""
+if [ "$INSTALL_PANEL_PLUGIN" -eq 1 ]; then
+    if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists libxfce4panel-2.0 gtk+-3.0; then
+        XFCE_LIBDIR="$(pkg-config --variable=libdir libxfce4panel-2.0)"
+        PANEL_LIB_DIR="${XFCE_LIBDIR}/xfce4/panel/plugins"
+        PANEL_DATA_DIR="/usr/share/xfce4/panel/plugins"
+        PANEL_SO_DEST="${PANEL_LIB_DIR}/libpomodoro-xfce.so"
+        PANEL_DESKTOP_DEST="${PANEL_DATA_DIR}/pomodoro-xfce.desktop"
+
+        for dst in "$PANEL_SO_DEST" "$PANEL_DESKTOP_DEST"; do
+            if [ -L "$dst" ]; then
+                echo "error: refusing to overwrite symlink at $dst" >&2
+                exit 1
+            fi
+        done
+
+        echo "==> Building native XFCE4 panel plugin..."
+        STAGE_SO="$(mktemp "${TMPDIR:-/tmp}/libpomodoro-xfce.XXXXXX.so")"
+        # shellcheck disable=SC2046
+        "${BLOOD_CC:-clang}" -std=c11 -fPIC -O2 -Wall -Wextra -Werror -Wformat=2 -Wshadow \
+            -fstack-protector-strong -D_FORTIFY_SOURCE=2 \
+            $(pkg-config --cflags libxfce4panel-2.0 gtk+-3.0) \
+            -o "$STAGE_SO" "$REPO_ROOT/panel-plugin/pomodoro-panel.c" \
+            -shared -Wl,-z,relro,-z,now \
+            $(pkg-config --libs libxfce4panel-2.0 gtk+-3.0)
+
+        echo "==> Installing native XFCE4 panel plugin (requires root for /usr)..."
+        if [ "$(id -u)" -eq 0 ]; then
+            install -d -m 0755 "$PANEL_LIB_DIR" "$PANEL_DATA_DIR"
+            install -m 0755 "$STAGE_SO" "$PANEL_SO_DEST"
+            install -m 0644 "$REPO_ROOT/panel-plugin/pomodoro-xfce.desktop" "$PANEL_DESKTOP_DEST"
+        else
+            sudo install -d -m 0755 "$PANEL_LIB_DIR" "$PANEL_DATA_DIR"
+            sudo install -m 0755 "$STAGE_SO" "$PANEL_SO_DEST"
+            sudo install -m 0644 "$REPO_ROOT/panel-plugin/pomodoro-xfce.desktop" "$PANEL_DESKTOP_DEST"
+        fi
+        rm -f -- "$STAGE_SO"
+        STAGE_SO=""
+        PANEL_PLUGIN_INSTALLED=1
+    else
+        echo "note: skipping native XFCE4 panel plugin (install headers with: sudo apt install libxfce4panel-2.0-dev pkg-config)"
+    fi
+fi
+
 trap - EXIT
 
 # Keep newly created config directories/files owner-only.
 (umask 077 && "$BIN_PATH" config init)
 
-# Auto-detect an existing XFCE GenMon plugin pointing at pomodoro-xfce for instant refresh.
+# Auto-detect an existing legacy GenMon plugin if present.
 PANEL_DIR="$HOME/.config/xfce4/panel"
 DETECTED_GENMON=""
 if [ -d "$PANEL_DIR" ]; then
@@ -115,26 +191,36 @@ fi
 
 if [ -n "$DETECTED_GENMON" ]; then
     "$BIN_PATH" config set genmon-id "$DETECTED_GENMON" >/dev/null
-    echo "==> Configured instant panel refresh for $DETECTED_GENMON"
 fi
 
 echo ""
 echo "Installed CLI:     $BIN_PATH"
 echo "Installed GUI:     $UI_BIN_PATH"
 echo "Installed Desktop: $DESKTOP_PATH"
+if [ "$PANEL_PLUGIN_INSTALLED" -eq 1 ]; then
+    echo "Installed Plugin:  $PANEL_SO_DEST"
+    echo "Installed Entry:   $PANEL_DESKTOP_DEST"
+fi
 "$BIN_PATH" version
 
-if [ -z "$DETECTED_GENMON" ]; then
+if [ "$PANEL_PLUGIN_INSTALLED" -eq 1 ]; then
+    cat <<'EOF'
+
+Add the widget to your XFCE panel:
+  1. Right-click your XFCE panel -> Panel -> Add New Items...
+  2. Select "Pomodoro Timer" and click Add.
+  3. Left-click to Start/Pause; right-click for Start/Pause, Open GUI, Reset, Skip, or Exit.
+EOF
+elif [ -z "$DETECTED_GENMON" ]; then
     cat <<EOF
 
-Next steps to add the widget to your XFCE panel:
-  1. Right-click your XFCE panel -> Panel -> Add New Items...
-  2. Add "Generic Monitor" (package: xfce4-genmon-plugin).
-  3. Right-click the new Generic Monitor -> Properties:
-       Command:    $BIN_PATH render
-       Label:      (unchecked)
-       Period (s): 1.00
-  4. (Optional) Re-run this script once added to auto-enable 0ms instant click refresh!
-  5. Open the GUI anytime from Applications -> Accessories -> Pomodoro Timer.
+To enable the native "Pomodoro Timer" panel item, install the XFCE dev headers and re-run:
+  sudo apt install libxfce4panel-2.0-dev pkg-config
+  ./scripts/install-xfce.sh
+
+Or use Generic Monitor (xfce4-genmon-plugin) manually with:
+  Command:    $BIN_PATH render
+  Label:      (unchecked)
+  Period (s): 1.00
 EOF
 fi
