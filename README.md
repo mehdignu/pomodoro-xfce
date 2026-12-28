@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/banner.png" alt="pomodoro-xfce — XFCE Panel Pomodoro Timer built with Blood" width="100%">
+  <img src="docs/banner.png" alt="pomodoro-xfce — XFCE Panel Pomodoro Timer written in Blood" width="100%">
 </p>
 
 # pomodoro-xfce
