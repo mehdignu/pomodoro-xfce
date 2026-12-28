@@ -162,7 +162,7 @@ if [ "$INSTALL_PANEL_PLUGIN" -eq 1 ]; then
         STAGE_SO=""
         PANEL_PLUGIN_INSTALLED=1
     else
-        echo "note: skipping native XFCE4 panel plugin (install headers with: sudo apt install libxfce4panel-2.0-dev pkg-config)"
+        echo "note: skipping native XFCE4 panel plugin (install headers with: sudo apt install libxfce4panel-2.0-dev libxfce4ui-2-dev pkg-config)"
     fi
 fi
 
@@ -215,7 +215,7 @@ elif [ -z "$DETECTED_GENMON" ]; then
     cat <<EOF
 
 To enable the native "Pomodoro Timer" panel item, install the XFCE dev headers and re-run:
-  sudo apt install libxfce4panel-2.0-dev pkg-config
+  sudo apt install libxfce4panel-2.0-dev libxfce4ui-2-dev pkg-config
   ./scripts/install-xfce.sh
 
 Or use Generic Monitor (xfce4-genmon-plugin) manually with:

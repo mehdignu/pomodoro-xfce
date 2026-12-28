@@ -304,7 +304,7 @@ jobs:
           set -euo pipefail
           sudo DEBIAN_FRONTEND=noninteractive apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            clang libxfce4panel-2.0-dev pkg-config
+            clang libxfce4panel-2.0-dev libxfce4ui-2-dev pkg-config
 
       - name: Build native XFCE4 panel plugin (-Wall -Wextra -Werror)
         run: |

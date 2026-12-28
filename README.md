@@ -10,7 +10,7 @@ A lightweight, security-hardened native **XFCE Panel** Pomodoro timer widget, wr
 
 ```bash
 # Install Clang 16+ (required by Blood), XFCE panel headers, notifications, and GTK3 bindings
-sudo apt install clang lld libxfce4panel-2.0-dev pkg-config libnotify-bin python3-gi gir1.2-gtk-3.0
+sudo apt install clang lld libxfce4panel-2.0-dev libxfce4ui-2-dev pkg-config libnotify-bin python3-gi gir1.2-gtk-3.0
 
 # Install Blood (verifies SHA-256 checksums)
 curl -fsSL https://blood-lang.org/install.sh | sh
