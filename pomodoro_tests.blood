@@ -537,7 +537,7 @@ test "status snapshot JSON round-trip and click_action gui target" {
 
     let panel_out = render_panel_fields(state, cfg, 1300)
     assert panel_out.contains("STATUS=Running\n")
-    assert panel_out.contains("MARKUP=<span foreground='#FF6B6B' weight='bold'>🍅 25:00</span>")
+    assert panel_out.contains("MARKUP=<span foreground='#FF6B6B' weight='bold' font_features='tnum=1'>🍅 25:00</span>")
     assert panel_out.contains("TOOLTIP_LINE=<b>Pomodoro Timer</b> — Focus (Running)\n")
     assert panel_out.contains("TOOLTIP_LINE=<i>Left-click: pause · Right-click: menu</i>\n")
 }

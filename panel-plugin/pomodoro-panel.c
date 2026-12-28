@@ -407,8 +407,32 @@ static void pomodoro_construct(XfcePanelPlugin *plugin) {
     gtk_widget_set_can_focus(p->button, FALSE);
 
     p->label = gtk_label_new("🍅 25:00");
+    /* Reserve a stable minimum character width and center text so clicking/ticking never shifts panel layout. */
+    gtk_label_set_width_chars(GTK_LABEL(p->label), 12);
+    gtk_label_set_xalign(GTK_LABEL(p->label), 0.5f);
     gtk_widget_set_margin_start(p->label, 4);
     gtk_widget_set_margin_end(p->label, 4);
+
+    /* Apply plugin-local CSS only (never screen-wide) for crisp tabular numerals and consistent padding. */
+    GtkCssProvider *css = gtk_css_provider_new();
+    (void)gtk_css_provider_load_from_data(
+        css,
+        "button { padding: 0 4px; } label { font-feature-settings: \"tnum\"; }",
+        -1,
+        NULL
+    );
+    gtk_style_context_add_provider(
+        gtk_widget_get_style_context(p->button),
+        GTK_STYLE_PROVIDER(css),
+        GTK_STYLE_PROVIDER_PRIORITY_APPLICATION
+    );
+    gtk_style_context_add_provider(
+        gtk_widget_get_style_context(p->label),
+        GTK_STYLE_PROVIDER(css),
+        GTK_STYLE_PROVIDER_PRIORITY_APPLICATION
+    );
+    g_object_unref(css);
+
     gtk_container_add(GTK_CONTAINER(p->button), p->label);
 
     gtk_container_add(GTK_CONTAINER(plugin), p->button);

@@ -170,15 +170,12 @@ pub fn render_genmon(state: State, cfg: Config, now_epoch_s: i64, self_bin: str)
         .Paused => "⏸"
         .Idle | .Running => state.phase.icon()
     }
-    let weight = match state.status {
-        .Idle => "normal"
-        .Running | .Paused => "bold"
-    }
 
-    let txt: str = "<span foreground='$color' weight='$weight'>$icon $mmss</span>"
+    // Keep font weight and tabular numerals constant across all states so panel width never jitters.
+    let txt: str = "<span foreground='$color' weight='bold' font_features='tnum=1'>$icon $mmss</span>"
     if safe.show_daily_count && state.completed_today > 0 {
         let count_str = std.text.show(state.completed_today)
-        txt.push("<span foreground='#95A5A6' size='small'> · $count_str</span>")
+        txt.push("<span foreground='#95A5A6' size='small' font_features='tnum=1'> · $count_str</span>")
     }
 
     let phase_lbl = escape_markup(state.phase.label())
@@ -228,15 +225,12 @@ pub fn render_panel_fields(state: State, cfg: Config, now_epoch_s: i64) -> str {
         .Paused => "⏸"
         .Idle | .Running => state.phase.icon()
     }
-    let weight = match state.status {
-        .Idle => "normal"
-        .Running | .Paused => "bold"
-    }
 
-    let markup: str = "<span foreground='$color' weight='$weight'>$icon $mmss</span>"
+    // Keep font weight and tabular numerals constant across all states so panel width never jitters.
+    let markup: str = "<span foreground='$color' weight='bold' font_features='tnum=1'>$icon $mmss</span>"
     if safe.show_daily_count && state.completed_today > 0 {
         let count_str = std.text.show(state.completed_today)
-        markup.push("<span foreground='#95A5A6' size='small'> · $count_str</span>")
+        markup.push("<span foreground='#95A5A6' size='small' font_features='tnum=1'> · $count_str</span>")
     }
 
     let status_key = match state.status {
