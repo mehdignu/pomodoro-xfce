@@ -315,7 +315,7 @@ jobs:
         run: |
           set -euo pipefail
           so="panel-plugin/libpomodoro-xfce.so"
-          nm -D --defined-only "$so" | grep -Fq "xfce_panel_module_init"
+          nm -D --defined-only "$so" | grep -Fq "xfce_panel_module_construct"
           readelf -l "$so" | grep -Fq "GNU_RELRO"
           readelf -d "$so" | grep -Fq "BIND_NOW"
           if nm -D --undefined-only "$so" | grep -Eq '\b(system|popen|g_spawn_command_line_sync|g_spawn_command_line_async)\b'; then
