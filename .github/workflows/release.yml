@@ -1,0 +1,146 @@
+name: Release
+
+# Strictly tag-push only (never runs on pull requests or forks).
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  BLOOD_VERSION: "0.0.25"
+  BLOOD_REPO_COMMIT: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+  BLOOD_INSTALLER_SHA256: "274a4dcb8b763c0f565110f77aa764f26b1d46dd071cbed569ecf195ede8adb3"
+  BLOOD_BIN_SHA256: "1b4f8035447afe307ce1c48239579948ddab8b0014e09f44661e7eafd63192de"
+
+jobs:
+  release:
+    name: Build verified release artifacts and publish GitHub Release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout tagged commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: false
+          lfs: false
+          fetch-depth: 1
+
+      - name: Validate tag format and version match
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "error: invalid release tag '$TAG_NAME'" >&2
+            exit 1
+          fi
+          ver="${TAG_NAME#v}"
+          grep -Fq -- "version: \"${ver}\"" package.blood
+          grep -Fq -- "pub const VERSION: str = \"${ver}\"" main.blood
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo DEBIAN_FRONTEND=noninteractive apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            clang lld libxfce4panel-2.0-dev libxfce4ui-2-dev pkg-config
+
+      - name: Install commit-pinned Blood toolchain (double SHA-256 verified)
+        run: |
+          set -euo pipefail
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          curl -fsSL --proto '=https' --tlsv1.2 \
+            --connect-timeout 30 --retry 3 --retry-delay 2 \
+            -o "$tmp_dir/install.sh" \
+            "https://raw.githubusercontent.com/anomalyco/blood/${BLOOD_REPO_COMMIT}/tools/install/install.sh"
+          printf '%s  %s\n' "$BLOOD_INSTALLER_SHA256" "$tmp_dir/install.sh" | sha256sum -c -
+          sh "$tmp_dir/install.sh" --version "$BLOOD_VERSION"
+          printf '%s  %s\n' "$BLOOD_BIN_SHA256" "$HOME/.blood/toolchains/v${BLOOD_VERSION}/blood" | sha256sum -c -
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Run full test & verification gate (offline)
+        env:
+          BLOOD_OFFLINE: "1"
+          BLOOD_TOOLCHAIN_AUTO: "0"
+        run: |
+          set -euo pipefail
+          blood check
+          blood lint
+          blood test
+          python3 -m unittest discover -s ui -p 'test_*.py' -v
+          bash -n scripts/install-xfce.sh scripts/uninstall-xfce.sh
+          shellcheck scripts/install-xfce.sh scripts/uninstall-xfce.sh
+          make -C panel-plugin CC=clang
+          nm -D --defined-only panel-plugin/libpomodoro-xfce.so | grep -Fq "xfce_panel_module_construct"
+          make -C panel-plugin clean
+
+      - name: Build release archive and SHA256SUMS.txt
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+          BLOOD_OFFLINE: "1"
+          BLOOD_TOOLCHAIN_AUTO: "0"
+        run: |
+          set -euo pipefail
+          dist_dir="$(mktemp -d)"
+          stage_root="$dist_dir/pomodoro-xfce-${TAG_NAME}-linux-x86_64"
+          mkdir -p "$stage_root"
+
+          blood build --release -o "$stage_root/pomodoro-xfce"
+          chmod 0755 "$stage_root/pomodoro-xfce"
+          cp -- ui/pomodoro-xfce-ui "$stage_root/pomodoro-xfce-ui"
+          chmod 0755 "$stage_root/pomodoro-xfce-ui"
+          cp -r -- panel-plugin scripts README.md LICENSE SECURITY.md "$stage_root/"
+
+          out_dir="$RUNNER_TEMP/release-assets"
+          mkdir -p "$out_dir"
+          archive="pomodoro-xfce-${TAG_NAME}-linux-x86_64.tar.gz"
+          tar -C "$dist_dir" -czf "$out_dir/$archive" "pomodoro-xfce-${TAG_NAME}-linux-x86_64"
+          (
+            cd "$out_dir"
+            sha256sum "$archive" > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          out_dir="$RUNNER_TEMP/release-assets"
+          archive="pomodoro-xfce-${TAG_NAME}-linux-x86_64.tar.gz"
+
+          cat > "$out_dir/notes.md" <<EOF
+          ## pomodoro-xfce ${TAG_NAME}
+
+          First public release of **pomodoro-xfce** — a lightweight, security-hardened native XFCE panel Pomodoro timer written in [Blood](https://blood-lang.org).
+
+          ### Highlights
+          - **Native XFCE4 Panel Plugin:** Selectable directly in **Panel → Add New Items… → Pomodoro Timer**, with left-click Start/Pause, stable width with tabular numerals, instant \`GFileMonitor\` sync, and a native right-click menu (**Start/Pause**, **Open GUI**, **Reset**, **Reset Cycle**, **Skip Phase**, **Exit**).
+          - **Pure Blood Core (\`pomodoro-xfce\`):** Zero third-party dependencies, zero network access, zero FFI/unsafe code, zero-write 1-second polling, local-timezone midnight rollover, desktop notifications (\`notify-send\`), and non-blocking audio chimes (\`paplay\`/\`aplay\`).
+          - **Native GTK3 Companion GUI (\`pomodoro-xfce-ui\`):** Single-instance GTK3 control & settings window matching your XFCE theme, installed into **Applications → Accessories → Pomodoro Timer**.
+          - **Clean Install & Uninstall:** \`./scripts/install-xfce.sh\` and \`./scripts/uninstall-xfce.sh\` (with \`--dry-run\` and \`--keep-config\`).
+          - **Security Hardened:** Direct \`posix_spawn\` execution (zero \`sh -c\`), Full RELRO panel plugin, \`O_NOFOLLOW | O_NONBLOCK\` 64 KiB bounded reads, and \`0600\` atomic writes in \`0700\` directories.
+
+          ### Verify Release Checksum
+          \`\`\`bash
+          sha256sum -c SHA256SUMS.txt
+          \`\`\`
+          EOF
+
+          gh release create "$TAG_NAME" \
+            "$out_dir/$archive" \
+            "$out_dir/SHA256SUMS.txt" \
+            --title "pomodoro-xfce ${TAG_NAME}" \
+            --notes-file "$out_dir/notes.md" \
+            --verify-tag
