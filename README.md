@@ -6,7 +6,18 @@
 
 A lightweight, security-hardened native **XFCE Panel** Pomodoro timer widget, written in [Blood](https://blood-lang.org).
 
-## 1. Install (Debian / XFCE)
+## 1. Install (Debian / Ubuntu / Mint XFCE)
+
+### Option A: `.deb` Package *(Recommended — no Blood or Clang needed)*
+
+Download `xfce4-pomodoro-plugin_<version>-1_amd64.deb` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/mehdignu/pomodoro-xfce/releases/latest), verify the checksum, and install:
+
+```bash
+sha256sum --ignore-missing -c SHA256SUMS.txt
+sudo apt install ./xfce4-pomodoro-plugin_*_amd64.deb
+```
+
+### Option B: Build from Source
 
 ```bash
 # Install Clang 16+ (required by Blood), XFCE panel headers, notifications, and GTK3 bindings
@@ -22,7 +33,7 @@ cd pomodoro-xfce
 ./scripts/install-xfce.sh
 ```
 
-*(Prefer not to install the system panel plugin? Pass `--no-panel-plugin` and use `xfce4-genmon-plugin` with `~/.local/bin/pomodoro-xfce render`.)*
+*(Prefer building your own `.deb` locally? Run `./scripts/build-deb.sh`. Prefer GenMon without root? Pass `--no-panel-plugin` and use `xfce4-genmon-plugin` with `~/.local/bin/pomodoro-xfce render`.)*
 
 ## 2. Add to Your XFCE Panel
 
@@ -79,13 +90,18 @@ Files (XDG-compliant, overridable via `POMODORO_XFCE_CONFIG` and `POMODORO_XFCE_
 
 ## 5. Uninstall
 
-Right-click **Pomodoro Timer** on the panel → **Exit (Remove from Panel)**, then run:
+Right-click **Pomodoro Timer** on the panel → **Exit (Remove from Panel)**, then:
 
-```bash
-./scripts/uninstall-xfce.sh
-```
-
-This removes the CLI, GTK3 GUI, desktop menu entry, native XFCE panel plugin files, and config/state files cleanly (pass `--dry-run` to preview or `--keep-config` to keep `config.json`).
+- **If installed via `.deb`:**
+  ```bash
+  sudo apt remove xfce4-pomodoro-plugin
+  ```
+  *(Optionally remove `~/.config/pomodoro-xfce` and `~/.local/state/pomodoro-xfce` if you also want to delete your config/state.)*
+- **If installed from source:**
+  ```bash
+  ./scripts/uninstall-xfce.sh
+  ```
+  *(Removes the CLI, GTK3 GUI, desktop entry, panel plugin, and config/state files cleanly; pass `--dry-run` to preview or `--keep-config` to keep `config.json`.)*
 
 ## Security & Testing
 

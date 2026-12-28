@@ -1,7 +1,9 @@
 # Blood build artifacts & local stores
 /build/
+/dist/
 /target/
 /pomodoro-xfce
+*.deb
 *.o
 *.ll
 *.bc

@@ -20,7 +20,7 @@ env:
 
 jobs:
   release:
-    name: Build verified release artifacts and publish GitHub Release
+    name: Build verified Debian package, tarball, and publish GitHub Release
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -78,36 +78,51 @@ jobs:
           blood lint
           blood test
           python3 -m unittest discover -s ui -p 'test_*.py' -v
-          bash -n scripts/install-xfce.sh scripts/uninstall-xfce.sh
-          shellcheck scripts/install-xfce.sh scripts/uninstall-xfce.sh
-          make -C panel-plugin CC=clang
-          nm -D --defined-only panel-plugin/libpomodoro-xfce.so | grep -Fq "xfce_panel_module_construct"
-          make -C panel-plugin clean
+          bash -n scripts/install-xfce.sh scripts/uninstall-xfce.sh scripts/build-deb.sh
+          shellcheck scripts/install-xfce.sh scripts/uninstall-xfce.sh scripts/build-deb.sh
 
-      - name: Build release archive and SHA256SUMS.txt
+      - name: Build .deb package, portable release tarball, and SHA256SUMS.txt
         env:
           TAG_NAME: ${{ github.ref_name }}
           BLOOD_OFFLINE: "1"
           BLOOD_TOOLCHAIN_AUTO: "0"
         run: |
           set -euo pipefail
+          ver="${TAG_NAME#v}"
+          out_dir="$RUNNER_TEMP/release-assets"
+          mkdir -p "$out_dir"
+
+          # 1. Build Debian/Ubuntu XFCE package (.deb) and verify install/remove cleanly.
+          ./scripts/build-deb.sh --out-dir "$out_dir"
+          deb_file="xfce4-pomodoro-plugin_${ver}-1_amd64.deb"
+          test -f "$out_dir/$deb_file"
+          if dpkg-deb -c "$out_dir/$deb_file" | awk '{print $2}' | grep -vq '^root/root$'; then
+            echo "error: non-root ownership found inside $deb_file" >&2
+            exit 1
+          fi
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$out_dir/$deb_file"
+          /usr/bin/pomodoro-xfce version
+          sudo DEBIAN_FRONTEND=noninteractive apt-get remove -y xfce4-pomodoro-plugin
+
+          # 2. Build portable Linux x86-64 tarball (BLOOD_CPU=generic).
           dist_dir="$(mktemp -d)"
+          trap 'rm -rf -- "$dist_dir"' EXIT
           stage_root="$dist_dir/pomodoro-xfce-${TAG_NAME}-linux-x86_64"
           mkdir -p "$stage_root"
 
-          blood build --release -o "$stage_root/pomodoro-xfce"
+          BLOOD_CPU=generic blood build --release -o "$stage_root/pomodoro-xfce"
           chmod 0755 "$stage_root/pomodoro-xfce"
           cp -- ui/pomodoro-xfce-ui "$stage_root/pomodoro-xfce-ui"
           chmod 0755 "$stage_root/pomodoro-xfce-ui"
           cp -r -- panel-plugin scripts README.md LICENSE SECURITY.md "$stage_root/"
 
-          out_dir="$RUNNER_TEMP/release-assets"
-          mkdir -p "$out_dir"
           archive="pomodoro-xfce-${TAG_NAME}-linux-x86_64.tar.gz"
-          tar -C "$dist_dir" -czf "$out_dir/$archive" "pomodoro-xfce-${TAG_NAME}-linux-x86_64"
+          tar --owner=0 --group=0 -C "$dist_dir" -czf "$out_dir/$archive" "pomodoro-xfce-${TAG_NAME}-linux-x86_64"
+
+          # 3. Generate SHA256SUMS.txt for all release artifacts.
           (
             cd "$out_dir"
-            sha256sum "$archive" > SHA256SUMS.txt
+            sha256sum "$deb_file" "$archive" > SHA256SUMS.txt
             cat SHA256SUMS.txt
           )
 
@@ -117,28 +132,35 @@ jobs:
           TAG_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          ver="${TAG_NAME#v}"
           out_dir="$RUNNER_TEMP/release-assets"
+          deb_file="xfce4-pomodoro-plugin_${ver}-1_amd64.deb"
           archive="pomodoro-xfce-${TAG_NAME}-linux-x86_64.tar.gz"
 
           cat > "$out_dir/notes.md" <<EOF
           ## pomodoro-xfce ${TAG_NAME}
 
-          First public release of **pomodoro-xfce** — a lightweight, security-hardened native XFCE panel Pomodoro timer written in [Blood](https://blood-lang.org).
+          Security-hardened native **XFCE Panel** Pomodoro timer written in [Blood](https://blood-lang.org).
 
-          ### Highlights
-          - **Native XFCE4 Panel Plugin:** Selectable directly in **Panel → Add New Items… → Pomodoro Timer**, with left-click Start/Pause, stable width with tabular numerals, instant \`GFileMonitor\` sync, and a native right-click menu (**Start/Pause**, **Open GUI**, **Reset**, **Reset Cycle**, **Skip Phase**, **Exit**).
-          - **Pure Blood Core (\`pomodoro-xfce\`):** Zero third-party dependencies, zero network access, zero FFI/unsafe code, zero-write 1-second polling, local-timezone midnight rollover, desktop notifications (\`notify-send\`), and non-blocking audio chimes (\`paplay\`/\`aplay\`).
-          - **Native GTK3 Companion GUI (\`pomodoro-xfce-ui\`):** Single-instance GTK3 control & settings window matching your XFCE theme, installed into **Applications → Accessories → Pomodoro Timer**.
-          - **Clean Install & Uninstall:** \`./scripts/install-xfce.sh\` and \`./scripts/uninstall-xfce.sh\` (with \`--dry-run\` and \`--keep-config\`).
-          - **Security Hardened:** Direct \`posix_spawn\` execution (zero \`sh -c\`), Full RELRO panel plugin, \`O_NOFOLLOW | O_NONBLOCK\` 64 KiB bounded reads, and \`0600\` atomic writes in \`0700\` directories.
+          ### Quick Install on Debian / Ubuntu / Linux Mint XFCE (Recommended)
+          No Blood compiler or Clang needed — download \`${deb_file}\` and \`SHA256SUMS.txt\`, then run:
 
-          ### Verify Release Checksum
           \`\`\`bash
-          sha256sum -c SHA256SUMS.txt
+          sha256sum --ignore-missing -c SHA256SUMS.txt
+          sudo apt install ./${deb_file}
           \`\`\`
+
+          Then right-click your XFCE panel → **Panel** → **Add New Items…** → select **Pomodoro Timer** → **Add**.  
+          Uninstall anytime with \`sudo apt remove xfce4-pomodoro-plugin\`.
+
+          ### Highlights in ${TAG_NAME}
+          - **Debian/Ubuntu XFCE Package (\`.deb\`):** One-command \`apt\` install & clean \`apt remove\` with zero root maintainer scripts, \`root:root\` ownership, and portable x86-64 binaries (\`BLOOD_CPU=generic\`, glibc 2.34+).
+          - **Native XFCE4 Panel Plugin:** Left-click Start/Pause, fixed non-jittering width with tabular numerals, instant \`GFileMonitor\` sync, and right-click menu (**Start/Pause**, **Open GUI**, **Reset**, **Reset Cycle**, **Skip Phase**, **Exit**).
+          - **Pure Blood Core + GTK3 Companion GUI:** Zero third-party dependencies, zero network access, zero FFI/unsafe code, Full RELRO plugin, \`0600\` atomic state/config files in \`0700\` directories.
           EOF
 
           gh release create "$TAG_NAME" \
+            "$out_dir/$deb_file" \
             "$out_dir/$archive" \
             "$out_dir/SHA256SUMS.txt" \
             --title "pomodoro-xfce ${TAG_NAME}" \

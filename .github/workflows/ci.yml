@@ -70,17 +70,22 @@ jobs:
             exit 1
           fi
 
-          # 5. Verify no private keys, API tokens, or personal emails were committed (fail-closed on grep errors).
+          # 5. Verify no private keys, API tokens, or personal emails were committed (allows GitHub noreply only).
           set +e
-          git grep -En -e '-----BEGIN [A-Z ]*PRIVATE KEY-----|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' -- . ':!*.lock'
+          leaks="$(git grep -En -e '-----BEGIN [A-Z ]*PRIVATE KEY-----|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' -- . ':!*.lock')"
           rc=$?
           set -e
-          if [ "$rc" -eq 0 ]; then
-            echo "error: potential secret, private key, or email address found in tracked files" >&2
-            exit 1
-          elif [ "$rc" -ne 1 ]; then
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then
             echo "error: secret-leak scan failed unexpectedly (exit $rc)" >&2
             exit 1
+          fi
+          if [ "$rc" -eq 0 ]; then
+            filtered="$(printf '%s\n' "$leaks" | grep -Fv '@users.noreply.github.com' || true)"
+            if [ -n "$filtered" ]; then
+              printf '%s\n' "$filtered" >&2
+              echo "error: potential secret, private key, or personal email found in tracked files" >&2
+              exit 1
+            fi
           fi
 
       - name: Check Python GUI syntax and run UI unit tests
@@ -92,8 +97,8 @@ jobs:
       - name: Check shell script syntax and ShellCheck
         run: |
           set -euo pipefail
-          bash -n scripts/install-xfce.sh scripts/uninstall-xfce.sh
-          shellcheck scripts/install-xfce.sh scripts/uninstall-xfce.sh
+          bash -n scripts/install-xfce.sh scripts/uninstall-xfce.sh scripts/build-deb.sh
+          shellcheck scripts/install-xfce.sh scripts/uninstall-xfce.sh scripts/build-deb.sh
 
       - name: Verify uninstall-xfce.sh in scrubbed-env isolated sandbox
         run: |
@@ -322,3 +327,92 @@ jobs:
             echo "error: forbidden shell symbol imported in $so" >&2
             exit 1
           fi
+
+  deb-package:
+    name: Build and install/remove test Debian XFCE package (.deb)
+    needs: [policy-and-scripts]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: false
+          lfs: false
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo DEBIAN_FRONTEND=noninteractive apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            clang lld libxfce4panel-2.0-dev libxfce4ui-2-dev pkg-config
+
+      - name: Install commit-pinned Blood toolchain (double SHA-256 verified)
+        run: |
+          set -euo pipefail
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          curl -fsSL --proto '=https' --tlsv1.2 \
+            --connect-timeout 30 --retry 3 --retry-delay 2 \
+            -o "$tmp_dir/install.sh" \
+            "https://raw.githubusercontent.com/anomalyco/blood/${BLOOD_REPO_COMMIT}/tools/install/install.sh"
+          printf '%s  %s\n' "$BLOOD_INSTALLER_SHA256" "$tmp_dir/install.sh" | sha256sum -c -
+          sh "$tmp_dir/install.sh" --version "$BLOOD_VERSION"
+          printf '%s  %s\n' "$BLOOD_BIN_SHA256" "$HOME/.blood/toolchains/v${BLOOD_VERSION}/blood" | sha256sum -c -
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Build .deb package and verify root:root ownership
+        env:
+          BLOOD_OFFLINE: "1"
+          BLOOD_TOOLCHAIN_AUTO: "0"
+        run: |
+          set -euo pipefail
+          ./scripts/build-deb.sh --out-dir dist
+          deb=(dist/xfce4-pomodoro-plugin_*_amd64.deb)
+          test -f "${deb[0]}"
+          # Ensure every entry inside the .deb is owned by root/root (no leaked runner username).
+          if dpkg-deb -c "${deb[0]}" | awk '{print $2}' | grep -vq '^root/root$'; then
+            echo "error: non-root ownership found inside .deb archive" >&2
+            dpkg-deb -c "${deb[0]}" >&2
+            exit 1
+          fi
+
+      - name: Install .deb, smoke-test installed binaries, and verify clean removal
+        run: |
+          set -euo pipefail
+          deb=(dist/xfce4-pomodoro-plugin_*_amd64.deb)
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "./${deb[0]}"
+
+          test -x /usr/bin/pomodoro-xfce
+          test -x /usr/bin/pomodoro-xfce-ui
+          test -f /usr/share/applications/pomodoro-xfce.desktop
+          test -f /usr/share/xfce4/panel/plugins/pomodoro-xfce.desktop
+          test -f /usr/lib/x86_64-linux-gnu/xfce4/panel/plugins/libpomodoro-xfce.so
+
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          env -i PATH="/usr/bin:/bin" HOME="$tmp_dir" /usr/bin/pomodoro-xfce version
+          env -i PATH="/usr/bin:/bin" HOME="$tmp_dir" /usr/bin/pomodoro-xfce panel | grep -Fq "STATUS=Idle"
+          env -i PATH="/usr/bin:/bin" HOME="$tmp_dir" /usr/bin/pomodoro-xfce status --json | grep -Fq '"formatted_time":"25:00"'
+
+          # Verify GTK3 UI resolves /usr/bin/pomodoro-xfce cleanly.
+          python3 -c '
+          import importlib.machinery, importlib.util
+          loader = importlib.machinery.SourceFileLoader("ui_mod", "/usr/bin/pomodoro-xfce-ui")
+          spec = importlib.util.spec_from_loader(loader.name, loader)
+          mod = importlib.util.module_from_spec(spec)
+          loader.exec_module(mod)
+          assert mod.resolve_backend_bin("/usr/bin/pomodoro-xfce-ui") == "/usr/bin/pomodoro-xfce"
+          '
+
+          # Verify clean apt removal leaves zero package files behind.
+          sudo DEBIAN_FRONTEND=noninteractive apt-get remove -y xfce4-pomodoro-plugin
+          test ! -e /usr/bin/pomodoro-xfce
+          test ! -e /usr/bin/pomodoro-xfce-ui
+          test ! -e /usr/share/applications/pomodoro-xfce.desktop
+          test ! -e /usr/share/xfce4/panel/plugins/pomodoro-xfce.desktop
+          test ! -e /usr/lib/x86_64-linux-gnu/xfce4/panel/plugins/libpomodoro-xfce.so
